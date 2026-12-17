@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { extractImagesFromDigitalPage } from './digitalImageExtractor.js';
 import type {
   PdfDigitalExtraction,
   PdfDigitalLine,
   PdfDigitalPage,
+  PdfExtractedImage,
   PdfLinkAnnotation,
   PdfOutlineNode,
   PdfTextSpan
@@ -11,6 +13,7 @@ import type {
 
 export interface DigitalPdfParserOptions {
   onProgress?: (current: number, total: number) => void;
+  extractImagesDir?: string;
 }
 
 const LINE_TOLERANCE = 3.5;
@@ -94,13 +97,28 @@ export async function parseDigitalPdf(
     }
 
     const lines = groupIntoLines(rawItems, p, viewport.width, viewport.height);
+    let images: PdfExtractedImage[] | undefined;
+    if (options.extractImagesDir && imageCount > 0) {
+      const extracted = await extractImagesFromDigitalPage(
+        page,
+        operators,
+        pdfjsLib.OPS,
+        p,
+        viewport.width,
+        viewport.height,
+        options.extractImagesDir
+      );
+      if (extracted.length > 0) images = extracted;
+    }
+
     pages.push({
       pageNumber: p,
       lines,
       rawText: lines.map((l) => l.text).join('\n'),
       width: viewport.width,
       height: viewport.height,
-      imageCount
+      imageCount,
+      images
     });
 
     for (const annotation of (await page.getAnnotations()) as any[]) {
@@ -138,6 +156,7 @@ export async function parseDigitalPdf(
     fileName,
     baseName: path.basename(fileName, path.extname(fileName)),
     pdfType: 'digital',
+    extractedImagesDir: options.extractImagesDir,
     outline,
     links,
     info: { title: metadata.Title?.trim() || undefined, author: metadata.Author?.trim() || undefined }

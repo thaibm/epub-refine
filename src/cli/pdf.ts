@@ -97,9 +97,10 @@ async function main() {
     });
     console.log(`\n   ✅ Đã hoàn tất OCR toàn bộ ${extraction.pages.length} trang.`);
   } else {
-    console.log(`\n⚡ [2/4] Đang trích xuất text streams và toạ độ font qua PDF.js...`);
+    console.log(`\n⚡ [2/4] Đang trích xuất text streams, toạ độ font và hình minh hoạ qua PDF.js...`);
     let lastProgress = 0;
     extraction = await parseDigitalPdf(pdfPath, {
+      extractImagesDir: imagesTempDir,
       onProgress(current, total) {
         const percent = Math.round((current / total) * 100);
         if (percent >= lastProgress + 10 || current === total) {
@@ -118,6 +119,7 @@ async function main() {
   let chapters: ChapterDraft[] | undefined;
   let finalTitle: string = options.title || bookTitle;
   let finalAuthor: string | undefined = options.author;
+  let digitalBackCoverPath: string | undefined;
 
   // Luồng PDF số: dựng cấu trúc theo bookmark/link của chính tài liệu
   if (classification.type === 'digital') {
@@ -134,9 +136,27 @@ async function main() {
       finalTitle = options.title || result.metadata.title;
       finalAuthor = options.author || result.metadata.author;
 
-      if (result.hasCoverPage && !options.cover) {
+      if (result.coverImageFileName) {
+        const extractedCover = path.join(imagesTempDir, result.coverImageFileName);
+        if (fs.existsSync(extractedCover)) {
+          if (!options.cover) {
+            fs.renameSync(extractedCover, coverTempPath);
+          } else {
+            fs.rmSync(extractedCover, { force: true });
+          }
+        }
+      } else if (result.hasCoverPage && !options.cover) {
         await extractDigitalCover(pdfPath, coverTempPath);
       }
+
+      if (result.backCoverImageFileName) {
+        const extractedBackCover = path.join(imagesTempDir, result.backCoverImageFileName);
+        if (fs.existsSync(extractedBackCover)) {
+          digitalBackCoverPath = path.join(scratchDir, `back_cover_${selectedPdf.baseName}${path.extname(result.backCoverImageFileName)}`);
+          fs.renameSync(extractedBackCover, digitalBackCoverPath);
+        }
+      }
+
       printDigitalReport(result.report, navigation, scratchDir, selectedPdf.baseName);
     } else {
       console.log(`   ℹ️ Tài liệu không có bookmark, link hay mục lục in, dùng thuật toán tách chương theo nội dung.`);
@@ -177,7 +197,7 @@ async function main() {
     author: finalAuthor,
     sourcePdfPath: pdfPath,
     coverImagePath: finalCoverImage,
-    backCoverImagePath: extraction.backCoverImagePath,
+    backCoverImagePath: digitalBackCoverPath || extraction.backCoverImagePath,
     imagesSourceDir: extraction.extractedImagesDir || imagesTempDir,
     targetDir: workspaceDir,
     autoFootnotes: false // Giữ nguyên bản chú thích ở bước trích xuất PDF
@@ -231,6 +251,9 @@ function printDigitalReport(
   const percent = (report.coverage * 100).toFixed(2);
   console.log(`   📊 Kiểm tra: ${report.matchedHeadings}/${report.tocEntries} tiêu đề khớp, nội dung giữ lại ${percent}% (${report.matchedWords}/${report.sourceWords} từ)`);
   console.log(`   🧹 Đã bỏ ${report.removedMarginLines} dòng lề trang.`);
+  if (report.extractedImagesCount > 0) {
+    console.log(`   🖼️  Đã trích xuất và chèn ${report.extractedImagesCount} hình minh hoạ.`);
+  }
 
   for (const item of report.unmatchedHeadings) {
     console.warn(`   ⚠️ Không tìm thấy tiêu đề trong thân sách: "${item.title}" (trang ${item.page})`);

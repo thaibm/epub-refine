@@ -1,10 +1,12 @@
 import { calculateTextSimilarity, normalizeTextForMatching } from './tocParser.js';
+import { parseRomanNumeral } from './digitalNavigation.js';
 import type { ChapterDraft } from './pdfToWorkspace.js';
 import type {
   PdfDigitalExtraction,
   PdfDigitalLine,
   PdfDigitalNavigation,
   PdfDigitalPage,
+  PdfExtractedImage,
   PdfNavEntry,
   PdfTocRegion
 } from './types.js';
@@ -32,6 +34,7 @@ export interface DigitalStructureReport {
   topMissingWords: [string, number][];
   removedMarginLines: number;
   removedMarginSamples: string[];
+  extractedImagesCount: number;
   pagesWithInlineImages: number[];
 }
 
@@ -39,6 +42,8 @@ export interface DigitalStructureResult {
   chapters: ChapterDraft[];
   metadata: DigitalBookMetadata;
   hasCoverPage: boolean;
+  coverImageFileName?: string;
+  backCoverImageFileName?: string;
   report: DigitalStructureReport;
 }
 
@@ -110,8 +115,13 @@ function isInTocRegion(line: PdfDigitalLine, region?: PdfTocRegion): boolean {
  * không dùng vùng cố định vì thân sách có thể nằm sát mép trang.
  */
 function findMarginLines(pages: PdfDigitalPage[], entries: PdfNavEntry[]): Set<PdfDigitalLine> {
-  const edgeKey = (line: PdfDigitalLine) =>
-    `${Math.round(line.baseline)}|${normalizeTextForMatching(line.text).replace(/\d+/g, '#')}`;
+  const edgeKey = (line: PdfDigitalLine) => {
+    const trimmed = line.text.trim();
+    if (trimmed.length <= 7 && parseRomanNumeral(trimmed) !== null) {
+      return `${Math.round(line.baseline)}|#roman#`;
+    }
+    return `${Math.round(line.baseline)}|${normalizeTextForMatching(line.text).replace(/\d+/g, '#')}`;
+  };
 
   const counts = new Map<string, number>();
   for (const page of pages) {
@@ -365,6 +375,67 @@ function splitLineAfterPrefix(line: PdfDigitalLine, prefix: string): PdfDigitalL
   return null;
 }
 
+interface PositionedImage {
+  image: PdfExtractedImage;
+  pageNumber: number;
+  baseline: number;
+}
+
+function renderImageHtml(img: PdfExtractedImage): string {
+  const alt = img.alt || `Hình minh hoạ trang ${img.pageNumber}`;
+  return `<div class="photo-plate"><img src="images/${escapeXml(img.fileName)}" alt="${escapeXml(alt)}"/></div>`;
+}
+
+function renderLinesWithImages(
+  lines: PdfDigitalLine[],
+  images: PositionedImage[],
+  metrics: Metrics,
+  asDisplayPages = false
+): string {
+  if (images.length === 0) {
+    return asDisplayPages ? renderPages(lines, metrics) : renderBlocks(buildBlocks(lines, metrics), metrics);
+  }
+
+  type Item =
+    | { kind: 'line'; pageNumber: number; baseline: number; line: PdfDigitalLine }
+    | { kind: 'image'; pageNumber: number; baseline: number; image: PdfExtractedImage };
+
+  const items: Item[] = [
+    ...lines.map((line) => ({ kind: 'line' as const, pageNumber: line.pageNumber, baseline: line.baseline, line })),
+    ...images.map((img) => ({ kind: 'image' as const, pageNumber: img.pageNumber, baseline: img.baseline, image: img.image }))
+  ];
+  items.sort((a, b) => a.pageNumber - b.pageNumber || b.baseline - a.baseline);
+
+  const chunks: string[] = [];
+  let pendingLines: PdfDigitalLine[] = [];
+
+  const flushLines = () => {
+    if (pendingLines.length === 0) return;
+    const html = asDisplayPages
+      ? renderPages(pendingLines, metrics)
+      : renderBlocks(buildBlocks(pendingLines, metrics), metrics);
+    if (html) chunks.push(html);
+    pendingLines = [];
+  };
+
+  for (const item of items) {
+    if (item.kind === 'line') {
+      pendingLines.push(item.line);
+    } else {
+      flushLines();
+      chunks.push(renderImageHtml(item.image));
+    }
+  }
+  flushLines();
+
+  return chunks.join('\n');
+}
+
+/** Bỏ chữ số chú thích dính cuối từ (ví dụ "pork curry2 of cunda3" -> "pork curry of cunda") */
+function stripTrailingFootnoteDigits(normalized: string): string {
+  return normalized.replace(/([a-z])\d+\b/g, '$1');
+}
+
 /** Tìm dòng tiêu đề từ vị trí link trỏ tới (link có thể trỏ lệch lên phía trước tiêu đề) */
 function locateHeading(
   lines: PdfDigitalLine[],
@@ -381,15 +452,28 @@ function locateHeading(
   }
 
   const title = normalizeTextForMatching(entry.title);
+  const titleHasLeadingNum = /^\d+\s+/.test(title);
   const limit = Math.min(lines.length, origin + HEADING_SEARCH_LINES);
 
   for (let start = origin; start < limit; start++) {
     if (lines[start].pageNumber > entry.page + 1) break;
-    const first = normalizeTextForMatching(lines[start].text);
-    if (!first) continue;
+    const rawFirst = normalizeTextForMatching(lines[start].text);
+    if (!rawFirst) continue;
+
+    // Cho phép khớp khi thân sách có thêm tiền tố số thứ tự (ví dụ "2. Birth" vs mục lục "Birth")
+    // hoặc có chữ số chú thích superscript dính cuối từ (ví dụ "pork curry2" vs "pork curry")
+    const firstCandidates = [rawFirst];
+    const cleanFirst = stripTrailingFootnoteDigits(rawFirst);
+    if (cleanFirst !== rawFirst) firstCandidates.push(cleanFirst);
+    if (!titleHasLeadingNum && /^\d+\s+/.test(rawFirst)) {
+      const noNum = rawFirst.replace(/^\d+\s+/, '');
+      firstCandidates.push(noNum);
+      const cleanNoNum = stripTrailingFootnoteDigits(noNum);
+      if (cleanNoNum !== noNum) firstCandidates.push(cleanNoNum);
+    }
 
     // Tiêu đề và câu dẫn đầu chương có thể nằm chung một dòng
-    if (first.startsWith(`${title} `)) {
+    if (rawFirst.startsWith(`${title} `)) {
       const remainder = splitLineAfterPrefix(lines[start], title);
       if (remainder) {
         lines[start] = remainder;
@@ -397,17 +481,22 @@ function locateHeading(
       }
     }
 
-    const isPrefix = title.startsWith(first) && first.length >= Math.min(3, title.length);
-    if (!isPrefix && calculateTextSimilarity(first, title) < 0.85) continue;
+    const matchedFirst = firstCandidates.find(
+      (cand) =>
+        (title.startsWith(cand) && cand.length >= Math.min(3, title.length)) ||
+        calculateTextSimilarity(cand, title) >= 0.85
+    );
+    if (!matchedFirst) continue;
 
-    let accumulated = first;
+    let accumulated = matchedFirst;
     let bodyStart = start + 1;
     while (accumulated !== title && bodyStart < lines.length) {
-      const next = normalizeTextForMatching(lines[bodyStart].text);
+      const rawNext = normalizeTextForMatching(lines[bodyStart].text);
+      const next = stripTrailingFootnoteDigits(rawNext);
       const candidate = `${accumulated} ${next}`.trim();
       if (next && !title.startsWith(candidate)) {
         const rest = title.slice(accumulated.length).trim();
-        const remainder = rest && next.startsWith(`${rest} `) ? splitLineAfterPrefix(lines[bodyStart], rest) : null;
+        const remainder = rest && rawNext.startsWith(`${rest} `) ? splitLineAfterPrefix(lines[bodyStart], rest) : null;
         if (remainder) {
           lines[bodyStart] = remainder;
           accumulated = title;
@@ -491,7 +580,9 @@ function buildReport(
   chapters: ChapterDraft[],
   margin: Set<PdfDigitalLine>,
   extraction: PdfDigitalExtraction,
-  coverPage: number | null
+  coverPage: number | null,
+  backCoverPage: number | null,
+  extractedImagesCount: number
 ): DigitalStructureReport {
   const sourceWords = wordsOf(sourceLines.map((line) => line.text).join(' '));
   const outputText = chapters.map((c) => c.htmlBody.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&')).join(' ');
@@ -530,8 +621,15 @@ function buildReport(
       .filter((line) => !/^\d+$/.test(line.text))
       .slice(0, 15)
       .map((line) => `p${line.pageNumber}: ${line.text}`),
+    extractedImagesCount,
     pagesWithInlineImages: extraction.pages
-      .filter((page) => page.imageCount > 0 && page.pageNumber !== coverPage)
+      .filter(
+        (page) =>
+          page.imageCount > 0 &&
+          page.pageNumber !== coverPage &&
+          page.pageNumber !== backCoverPage &&
+          (!page.images || page.images.length === 0)
+      )
       .map((page) => page.pageNumber)
   };
 }
@@ -551,13 +649,59 @@ export function structureDigitalBook(
   const firstPage = pages[0];
   const textChars = firstPage?.lines.filter((l) => !margin.has(l)).reduce((n, l) => n + l.text.length, 0) ?? 0;
   const coverPage = firstPage && firstPage.imageCount > 0 && textChars <= 20 ? firstPage.pageNumber : null;
+  const coverImageFileName = coverPage ? firstPage?.images?.[0]?.fileName : undefined;
+
+  const lastPageObj = pages.length > 1 ? pages[pages.length - 1] : undefined;
+  const lastTextChars = lastPageObj?.lines.filter((l) => !margin.has(l)).reduce((n, l) => n + l.text.length, 0) ?? 0;
+  const backCoverPage =
+    lastPageObj && lastPageObj.imageCount > 0 && lastTextChars <= 20 ? lastPageObj.pageNumber : null;
+  const backCoverImageFileName = backCoverPage ? lastPageObj?.images?.[0]?.fileName : undefined;
 
   const contentLines = pages
     .flatMap((page) => page.lines)
     .filter(
-      (line) => !margin.has(line) && !isInTocRegion(line, navigation.tocRegion) && line.pageNumber !== coverPage
+      (line) =>
+        !margin.has(line) &&
+        !isInTocRegion(line, navigation.tocRegion) &&
+        line.pageNumber !== coverPage &&
+        line.pageNumber !== backCoverPage
     );
   const metrics = computeMetrics(contentLines);
+
+  // Thu thập toàn bộ hình minh hoạ nội dung (loại trừ bìa trước/sau và vùng mục lục)
+  const allContentImages: PositionedImage[] = [];
+  for (const page of pages) {
+    if (page.pageNumber === coverPage || page.pageNumber === backCoverPage) continue;
+    if (page.pageNumber < options.startPage || page.pageNumber > options.endPage) continue;
+    for (const img of page.images || []) {
+      const baseline = img.bbox ? (img.bbox.y + img.bbox.h) * page.height : page.height;
+      const inToc =
+        navigation.tocRegion &&
+        page.pageNumber >= navigation.tocRegion.startPage &&
+        page.pageNumber <= navigation.tocRegion.endPage;
+      if (inToc) continue;
+      allContentImages.push({ image: img, pageNumber: page.pageNumber, baseline });
+    }
+  }
+  allContentImages.sort((a, b) => a.pageNumber - b.pageNumber || b.baseline - a.baseline);
+  let imageCursor = 0;
+
+  const takeImagesBefore = (boundary?: { pageNumber: number; baseline: number }): PositionedImage[] => {
+    const taken: PositionedImage[] = [];
+    while (imageCursor < allContentImages.length) {
+      const img = allContentImages[imageCursor];
+      if (
+        boundary &&
+        (img.pageNumber > boundary.pageNumber ||
+          (img.pageNumber === boundary.pageNumber && img.baseline <= boundary.baseline))
+      ) {
+        break;
+      }
+      taken.push(img);
+      imageCursor++;
+    }
+    return taken;
+  };
 
   const originalLines = [...contentLines]; // locateHeading có thể tách dòng trong contentLines
   const located: LocatedEntry[] = [];
@@ -577,14 +721,21 @@ export function structureDigitalBook(
   const chapters: ChapterDraft[] = [];
   const nextId = () => `part${String(chapters.length + 1).padStart(4, '0')}`;
 
+  const firstEntryLine = located[0] ? contentLines[located[0].start] : undefined;
+  const frontBoundary = firstEntryLine
+    ? { pageNumber: firstEntryLine.pageNumber, baseline: firstEntryLine.baseline }
+    : located[0]
+      ? { pageNumber: located[0].entry.page, baseline: Number.POSITIVE_INFINITY }
+      : undefined;
+  const frontImages = takeImagesBefore(frontBoundary);
   const frontInRange = frontLines.filter(inRange);
-  if (frontInRange.length > 0) {
+  if (frontInRange.length > 0 || frontImages.length > 0) {
     chapters.push({
       id: nextId(),
       title: FRONT_MATTER_TITLE,
       level: 1,
       frontMatter: true,
-      htmlBody: `<div class="pdf-front-matter">\n${renderPages(frontInRange, metrics)}\n</div>`
+      htmlBody: `<div class="pdf-front-matter">\n${renderLinesWithImages(frontInRange, frontImages, metrics, true)}\n</div>`
     });
   }
 
@@ -604,9 +755,18 @@ export function structureDigitalBook(
       }
     }
 
+    const nextEntry = located[index + 1];
+    const nextLine = nextEntry ? contentLines[nextEntry.start] : backLines[0];
+    const endBoundary = nextLine
+      ? { pageNumber: nextLine.pageNumber, baseline: nextLine.baseline }
+      : nextEntry
+        ? { pageNumber: nextEntry.entry.page, baseline: Number.POSITIVE_INFINITY }
+        : undefined;
+    const chapterImages = takeImagesBefore(endBoundary);
+
     const bodyInRange = body.filter(inRange);
     const headingInRange = item.entry.page >= options.startPage && item.entry.page <= options.endPage;
-    if (bodyInRange.length === 0 && !headingInRange) return;
+    if (bodyInRange.length === 0 && chapterImages.length === 0 && !headingInRange) return;
 
     const level = item.entry.level;
     const heading = `<h${level} class="pdf-toc-heading">${escapeXml(item.entry.title)}</h${level}>`;
@@ -614,22 +774,40 @@ export function structureDigitalBook(
       id: nextId(),
       title: item.entry.title,
       level,
-      htmlBody: `${heading}\n${renderBlocks(buildBlocks(bodyInRange, metrics), metrics)}`
+      htmlBody: `${heading}\n${renderLinesWithImages(bodyInRange, chapterImages, metrics, false)}`
     });
   });
 
+  const backImages = takeImagesBefore(undefined);
   const backInRange = backLines.filter(inRange);
-  if (backInRange.length > 0) {
+  if (backInRange.length > 0 || backImages.length > 0) {
     chapters.push({
       id: nextId(),
       title: BACK_MATTER_TITLE,
       level: 1,
-      htmlBody: `<div class="pdf-front-matter">\n${renderDisplayLines(backInRange, metrics)}\n</div>`
+      htmlBody: `<div class="pdf-front-matter">\n${renderLinesWithImages(backInRange, backImages, metrics, true)}\n</div>`
     });
   }
 
   const sourceLines = originalLines.filter(inRange);
-  const report = buildReport(navigation, located, sourceLines, chapters, margin, extraction, coverPage);
+  const report = buildReport(
+    navigation,
+    located,
+    sourceLines,
+    chapters,
+    margin,
+    extraction,
+    coverPage,
+    backCoverPage,
+    imageCursor
+  );
 
-  return { chapters, metadata, hasCoverPage: coverPage !== null, report };
+  return {
+    chapters,
+    metadata,
+    hasCoverPage: coverPage !== null,
+    coverImageFileName,
+    backCoverImageFileName,
+    report
+  };
 }

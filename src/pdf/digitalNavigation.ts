@@ -10,11 +10,25 @@ import type {
 } from './types.js';
 
 const TOC_TITLE_REGEX = /^\s*(?:mục\s*lục|table\s+of\s+contents|contents)\s*$/iu;
-const LEADER_WITH_NUMBER_REGEX = /[.…·_]{3,}\s*(\d{1,4})?\s*$/u;
+const LEADER_WITH_NUMBER_REGEX = /[.…·_]{2,}\s*(?:(\d{1,4})|([ivxlcdm]{1,7}))?\s*$/iu;
 const NEW_ITEM_REGEX = /^\s*(?:\d+\.|[IVXLCDM]+\.|(?:phần|chương|tiết|mục)\s+\S|lời\s+\S)/iu;
+const ROMAN_NUMERAL_REGEX = /^(?:m{0,3})(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})$/i;
 const MIN_LINKS_PER_TOC_PAGE = 3;
 const MIN_ENTRIES = 3;
 const MAX_TOC_LEVEL = 3;
+
+export function parseRomanNumeral(raw: string): number | null {
+  const s = raw.trim().toLowerCase();
+  if (!s || !ROMAN_NUMERAL_REGEX.test(s)) return null;
+  const map: Record<string, number> = { i: 1, v: 5, x: 10, l: 50, c: 100, d: 500, m: 1000 };
+  let total = 0;
+  for (let i = 0; i < s.length; i++) {
+    const curr = map[s[i]];
+    const next = map[s[i + 1]] || 0;
+    total += curr < next ? -curr : curr;
+  }
+  return total > 0 ? total : null;
+}
 
 /**
  * Xác định cấu trúc mục lục của PDF số theo độ tin cậy giảm dần:
@@ -50,18 +64,53 @@ function tidyTitle(title: string): string {
     .trim();
 }
 
-/** Bỏ dải dấu chấm và số trang ở cuối dòng mục lục */
-function stripPageReference(line: PdfDigitalLine): { text: string; hadReference: boolean } {
-  if (LEADER_WITH_NUMBER_REGEX.test(line.text)) {
-    return { text: line.text.replace(LEADER_WITH_NUMBER_REGEX, '').trim(), hadReference: true };
+interface StrippedReference {
+  text: string;
+  hadReference: boolean;
+  printedPage?: number;
+  numbering?: 'arabic' | 'roman';
+}
+
+/** Bỏ dải dấu chấm và số trang (Ả Rập hoặc La Mã) ở cuối dòng mục lục */
+function stripPageReference(line: PdfDigitalLine): StrippedReference {
+  const leaderMatch = line.text.match(LEADER_WITH_NUMBER_REGEX);
+  if (leaderMatch) {
+    const text = line.text.replace(LEADER_WITH_NUMBER_REGEX, '').trim();
+    if (leaderMatch[1]) {
+      return { text, hadReference: true, printedPage: parseInt(leaderMatch[1], 10), numbering: 'arabic' };
+    }
+    if (leaderMatch[2]) {
+      const roman = parseRomanNumeral(leaderMatch[2]);
+      if (roman !== null) {
+        return { text, hadReference: true, printedPage: roman, numbering: 'roman' };
+      }
+    }
+    return { text, hadReference: true };
   }
   const { spans } = line;
   if (spans.length >= 2) {
     const last = spans[spans.length - 1];
     const previous = spans[spans.length - 2];
-    const isDetachedNumber = /^\s*\d{1,4}\s*$/.test(last.text) && last.x - (previous.x + previous.width) >= 15;
-    if (isDetachedNumber) {
-      return { text: line.text.replace(/\s*\d{1,4}\s*$/, '').trim(), hadReference: true };
+    const detached = last.x - (previous.x + previous.width) >= 15;
+    if (detached) {
+      const lastTrim = last.text.trim();
+      if (/^\d{1,4}$/.test(lastTrim)) {
+        return {
+          text: line.text.replace(/\s*\d{1,4}\s*$/, '').trim(),
+          hadReference: true,
+          printedPage: parseInt(lastTrim, 10),
+          numbering: 'arabic'
+        };
+      }
+      const roman = parseRomanNumeral(lastTrim);
+      if (roman !== null && lastTrim.length <= 7) {
+        return {
+          text: line.text.replace(/\s*[ivxlcdm]{1,7}\s*$/i, '').trim(),
+          hadReference: true,
+          printedPage: roman,
+          numbering: 'roman'
+        };
+      }
     }
   }
   return { text: line.text.trim(), hadReference: false };
@@ -188,6 +237,7 @@ function navigationFromText(pages: PdfDigitalPage[]): PdfDigitalNavigation | nul
     title: string;
     x: number;
     printedPage: number;
+    numbering: 'arabic' | 'roman';
   }
   const drafts: Draft[] = [];
   let endPage = titlePageIndex;
@@ -202,19 +252,19 @@ function navigationFromText(pages: PdfDigitalPage[]): PdfDigitalNavigation | nul
     let pending = '';
     let pendingX: number | null = null;
     lines.forEach((line, lineIndex) => {
-      const { text, hadReference } = parsed[lineIndex];
+      const { text, hadReference, printedPage, numbering } = parsed[lineIndex];
       if (!hadReference) {
-        if (/^\d{1,4}$/.test(text)) return;
+        if (/^\d{1,4}$/.test(text) || parseRomanNumeral(text) !== null) return;
         pending = pending ? `${pending} ${text}` : text;
         pendingX ??= line.x;
         return;
       }
-      const printedPage = parseInt(line.text.match(/(\d{1,4})\s*$/)?.[1] || '', 10);
-      if (Number.isFinite(printedPage)) {
+      if (printedPage !== undefined && Number.isFinite(printedPage) && numbering) {
         drafts.push({
           title: tidyTitle(pending ? `${pending} ${text}` : text),
           x: pendingX ?? line.x,
-          printedPage
+          printedPage,
+          numbering
         });
       }
       pending = '';
@@ -226,18 +276,31 @@ function navigationFromText(pages: PdfDigitalPage[]): PdfDigitalNavigation | nul
 
   if (drafts.length < MIN_ENTRIES) return null;
 
-  const offset = bestPageOffset(pages, drafts);
+  const arabicDrafts = drafts.filter((d) => d.numbering === 'arabic');
+  const romanDrafts = drafts.filter((d) => d.numbering === 'roman');
+
+  const arabicResult = arabicDrafts.length > 0 ? bestPageOffset(pages, arabicDrafts) : { offset: 0, score: 0 };
+  const romanResult = romanDrafts.length > 0 ? bestPageOffset(pages, romanDrafts) : { offset: 0, score: 0 };
+
+  // Nếu không khớp được tiêu đề nào với offset đã tìm, tránh tạo mục lục lệch trang
+  if (arabicDrafts.length > 0 && arabicResult.score === 0 && romanResult.score === 0) {
+    return null;
+  }
+
   const levels = levelsFromIndents(drafts.map((d) => d.x));
   const titleLine = pages[titlePageIndex].lines.find((line) => TOC_TITLE_REGEX.test(line.text))!;
 
   return {
     source: 'text',
-    entries: drafts.map((d, index) => ({
-      title: d.title,
-      level: levels[index],
-      page: Math.min(pages.length, Math.max(1, d.printedPage + offset)),
-      y: Number.POSITIVE_INFINITY
-    })),
+    entries: drafts.map((d, index) => {
+      const offset = d.numbering === 'roman' ? romanResult.offset : arabicResult.offset;
+      return {
+        title: d.title,
+        level: levels[index],
+        page: Math.min(pages.length, Math.max(1, d.printedPage + offset)),
+        y: Number.POSITIVE_INFINITY
+      };
+    }),
     tocRegion: {
       startPage: titlePageIndex + 1,
       startY: titleLine.baseline,
@@ -247,22 +310,59 @@ function navigationFromText(pages: PdfDigitalPage[]): PdfDigitalNavigation | nul
   };
 }
 
+/** Kiểm tra tiêu đề mục lục có xuất hiện trên trang (hỗ trợ ghép 2 dòng và bỏ số thứ tự đầu dòng) */
+function pageMatchesTitle(page: PdfDigitalPage, normalizedTitle: string): boolean {
+  const titleHasLeadingNum = /^\d+\s+/.test(normalizedTitle);
+  for (let i = 0; i < page.lines.length; i++) {
+    const raw = normalizeTextForMatching(page.lines[i].text);
+    if (!raw) continue;
+    if (calculateTextSimilarity(raw, normalizedTitle) >= 0.8) return true;
+    if (!titleHasLeadingNum && /^\d+\s+/.test(raw)) {
+      const stripped = raw.replace(/^\d+\s+/, '');
+      if (calculateTextSimilarity(stripped, normalizedTitle) >= 0.8) return true;
+    }
+    if (i + 1 < page.lines.length) {
+      const combined = `${raw} ${normalizeTextForMatching(page.lines[i + 1].text)}`.trim();
+      if (calculateTextSimilarity(combined, normalizedTitle) >= 0.8) return true;
+    }
+  }
+  return false;
+}
+
 /** Tìm độ lệch giữa số trang in và số trang PDF sao cho nhiều tiêu đề khớp nhất */
-function bestPageOffset(pages: PdfDigitalPage[], drafts: { title: string; printedPage: number }[]): number {
+function bestPageOffset(
+  pages: PdfDigitalPage[],
+  drafts: { title: string; printedPage: number }[]
+): { offset: number; score: number } {
+  const minPrinted = Math.min(...drafts.map((d) => d.printedPage));
+  const maxPrinted = Math.max(...drafts.map((d) => d.printedPage));
+  const minOffset = Math.max(-20, 1 - minPrinted);
+  const maxOffset = Math.min(pages.length - 1, Math.max(40, pages.length - minPrinted));
+
+  // Lấy tối đa 40 mẫu trải đều để tìm offset nhanh ngay cả khi sách có hàng trăm mục
+  const maxSamples = 40;
+  const step = drafts.length > maxSamples ? drafts.length / maxSamples : 1;
+  const samples: { title: string; printedPage: number }[] = [];
+  for (let i = 0; i < drafts.length; i += step) {
+    const d = drafts[Math.floor(i)];
+    samples.push({ title: normalizeTextForMatching(d.title), printedPage: d.printedPage });
+  }
+
   let bestOffset = 0;
-  let bestScore = -1;
-  for (let offset = -10; offset <= 30; offset++) {
+  let bestScore = 0;
+  for (let offset = minOffset; offset <= maxOffset; offset++) {
+    // Bỏ qua offset nếu phần lớn các trang sẽ văng ra ngoài phạm vi tài liệu
+    if (minPrinted + offset > pages.length || maxPrinted + offset < 1) continue;
     let score = 0;
-    for (const draft of drafts) {
+    for (const draft of samples) {
       const page = pages[draft.printedPage + offset - 1];
       if (!page) continue;
-      const title = normalizeTextForMatching(draft.title);
-      if (page.lines.some((line) => calculateTextSimilarity(line.text, title) >= 0.8)) score++;
+      if (pageMatchesTitle(page, draft.title)) score++;
     }
     if (score > bestScore) {
       bestScore = score;
       bestOffset = offset;
     }
   }
-  return bestOffset;
+  return { offset: bestOffset, score: bestScore };
 }
