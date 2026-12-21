@@ -481,7 +481,7 @@ ${navPointsXml}  </navMap>
           });
         }
 
-        const adjustedTree = adjustHrefsForNcx(navTree);
+        const adjustedTree = TocBuilder.sanitizeTocAnchors(adjustHrefsForNcx(navTree), unpacked, ncxDir);
         const ncxContent = TocBuilder.generateNcx(adjustedTree, title, bookUid);
         unpacked.setFileString(ncxPath, ncxContent);
 
@@ -531,14 +531,18 @@ ${navPointsXml}  </navMap>
         });
       }
 
-      const adjustedTree = adjustHrefs(ncxTree);
+      const sanitizedNcxTree = TocBuilder.sanitizeTocAnchors(ncxTree, unpacked, ncxDir);
+      const ncxContentUpdated = TocBuilder.generateNcx(sanitizedNcxTree, title, bookUid);
+      unpacked.setFileString(ncxPath, ncxContentUpdated);
+
+      const adjustedTree = TocBuilder.sanitizeTocAnchors(adjustHrefs(sanitizedNcxTree), unpacked, navDir);
       const navContent = TocBuilder.generateNavXhtml(adjustedTree, title);
       unpacked.setFileString(navZipPath, navContent);
       opfManager.ensureManifestItem('nav', navRelativeHref, 'application/xhtml+xml', 'nav');
       opfManager.save();
 
       return {
-        totalHeadings: ncxTree.length,
+        totalHeadings: sanitizedNcxTree.length,
         navZipPath,
         ncxZipPath: ncxPath
       };
@@ -546,6 +550,191 @@ ${navPointsXml}  </navMap>
 
     // 3. Fallback: chỉ khi sách hoàn toàn không có TOC nào mới quét H1/H2/H3
     return TocBuilder.syncAllToc(unpacked, opfManager, customTitle);
+  }
+
+  /**
+   * Kiểm tra toàn bộ #anchor trong cây mục lục:
+   * Nếu #hash không còn tồn tại trong file đích (ví dụ bị xoá khi chỉnh sửa HTML),
+   * tự động bỏ #hash để link trỏ về đầu file chương thay vì link chết trên Kindle.
+   */
+  static sanitizeTocAnchors(nodes: HeadingItem[], unpacked: any, baseDir: string): HeadingItem[] {
+    const fileContentCache = new Map<string, string | null>();
+    const normalizedBase = baseDir === '.' ? '' : baseDir;
+
+    function getTargetContent(relFile: string): string | null {
+      const zipPath = normalizedBase ? path.posix.normalize(path.posix.join(normalizedBase, relFile)) : path.posix.normalize(relFile);
+      if (fileContentCache.has(zipPath)) {
+        return fileContentCache.get(zipPath) ?? null;
+      }
+      if (!unpacked.hasFile(zipPath)) {
+        fileContentCache.set(zipPath, null);
+        return null;
+      }
+      const content = unpacked.getFileString(zipPath);
+      fileContentCache.set(zipPath, content);
+      return content;
+    }
+
+    function walk(list: HeadingItem[]): HeadingItem[] {
+      return list.map((node) => {
+        let safeHref = node.href;
+        if (safeHref && safeHref.includes('#')) {
+          const [relFile, hash] = safeHref.split('#');
+          if (relFile && hash) {
+            const content = getTargetContent(relFile);
+            if (content !== null && !content.includes(`id="${hash}"`) && !content.includes(`id='${hash}'`)) {
+              safeHref = relFile;
+            }
+          }
+        }
+        return {
+          ...node,
+          href: safeHref,
+          children: walk(node.children || [])
+        };
+      });
+    }
+
+    return walk(nodes);
+  }
+
+  /**
+   * Dịch toàn bộ tiêu đề mục lục (toc.ncx & nav.xhtml) sang tiếng Việt trong 1 request AI duy nhất,
+   * giữ nguyên 100% cấu trúc lồng cấp & href gốc, đồng thời lọc các #anchor chết cho Kindle.
+   */
+  static async translateAndSyncToc(
+    unpacked: any,
+    opfManager: any,
+    geminiClient: { analyzeGenericJson: <T>(prompt: string) => Promise<T> },
+    glossaryPromptFormatted = '',
+    customTitle?: string
+  ): Promise<{ totalHeadings: number; translatedCount: number; navZipPath?: string; ncxZipPath?: string }> {
+    const pkg = opfManager.getPackageInfo();
+    const title = customTitle || pkg.metadata.title || 'Untitled';
+    const bookUid = pkg.metadata.identifier || `urn:uuid:${Math.random().toString(36).substring(2)}`;
+
+    const navRelativeHref = 'nav.xhtml';
+    const navZipPath = opfManager.resolvePathInZip(navRelativeHref);
+    const ncxPath = pkg.tocHref
+      ? opfManager.resolvePathInZip(pkg.tocHref)
+      : unpacked.hasFile('toc.ncx')
+      ? 'toc.ncx'
+      : unpacked.hasFile('OEBPS/toc.ncx')
+      ? 'OEBPS/toc.ncx'
+      : 'toc.ncx';
+
+    // 1. Đọc cây TOC gốc (ưu tiên toc.ncx, fallback nav.xhtml)
+    let sourceTree: HeadingItem[] = [];
+    let sourceDir = path.posix.dirname(ncxPath);
+
+    if (unpacked.hasFile(ncxPath)) {
+      sourceTree = TocBuilder.parseNcxToTree(unpacked.getFileString(ncxPath));
+      sourceDir = path.posix.dirname(ncxPath);
+    }
+    if (sourceTree.length === 0 && unpacked.hasFile(navZipPath)) {
+      sourceTree = TocBuilder.parseNavXhtmlToTree(unpacked.getFileString(navZipPath));
+      sourceDir = path.posix.dirname(navZipPath);
+    }
+
+    if (sourceTree.length === 0) {
+      const fallback = TocBuilder.preserveAndSyncToc(unpacked, opfManager, customTitle);
+      return { ...fallback, translatedCount: 0 };
+    }
+
+    // 2. Thu thập toàn bộ tiêu đề cần dịch theo thứ tự duyệt cây
+    const flatEntries: { idx: number; title: string }[] = [];
+    function collect(nodes: HeadingItem[]) {
+      for (const node of nodes) {
+        flatEntries.push({ idx: flatEntries.length, title: cleanTocTitle(node.title) });
+        if (node.children?.length) collect(node.children);
+      }
+    }
+    collect(sourceTree);
+
+    // 3. Dịch hàng loạt tiêu đề mục lục trong 1 request AI duy nhất
+    const translatedMap = new Map<number, string>();
+    try {
+      const prompt = `Bạn là biên dịch viên sách chuyên nghiệp Anh -> Việt.
+Hãy dịch danh sách tiêu đề Mục lục (Table of Contents) sau sang tiếng Việt tự nhiên, ngắn gọn, trang trọng, phù hợp hiển thị trên màn hình Kindle.
+
+QUY TẮC BẮT BUỘC:
+- Giữ nguyên số chương, số phần, mốc năm nếu có (ví dụ: "Part I: ..." -> "Phần I: ...", "1 My Call to Adventure: 1949–1967" -> "1 Tiếng gọi phiêu lưu của tôi: 1949–1967").
+- Dịch chuẩn các mục phổ biến: "Cover" -> "Bìa sách", "Dedication" -> "Lời đề tặng", "Introduction" -> "Lời giới thiệu", "Contents" / "Table of Contents" -> "Mục lục", "Acknowledgments" -> "Lời cảm ơn", "Index" -> "Chỉ mục", "Notes" -> "Ghi chú", "About the Author" -> "Về tác giả".
+- Nhất quán với bảng thuật ngữ của sách (nếu có).
+- Trả về DUY NHẤT JSON đúng định dạng: {"translations": [{"idx": 0, "titleVi": "..."}, ...]} với đầy đủ tất cả idx.
+${glossaryPromptFormatted ? `\n${glossaryPromptFormatted}\n` : ''}
+DANH SÁCH TIÊU ĐỀ CẦN DỊCH:
+${JSON.stringify(flatEntries, null, 2)}`;
+
+      const result = await geminiClient.analyzeGenericJson<{
+        translations?: { idx: number; titleVi: string }[];
+      }>(prompt);
+
+      if (Array.isArray(result?.translations)) {
+        for (const item of result.translations) {
+          if (typeof item.idx === 'number' && typeof item.titleVi === 'string' && item.titleVi.trim()) {
+            translatedMap.set(item.idx, cleanTocTitle(item.titleVi));
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn(`   ⚠️ Không thể dịch mục lục tự động (${err?.message || err}), giữ nguyên mục lục gốc và đồng bộ anchor.`);
+    }
+
+    // 4. Áp dụng bản dịch lên cây mục lục, giữ nguyên cấu trúc phân cấp & href
+    let cursor = 0;
+    function applyTranslations(nodes: HeadingItem[]): HeadingItem[] {
+      return nodes.map((node) => {
+        const idx = cursor++;
+        const translatedTitle = translatedMap.get(idx) || cleanTocTitle(node.title);
+        return {
+          ...node,
+          title: translatedTitle,
+          children: applyTranslations(node.children || [])
+        };
+      });
+    }
+
+    const translatedTree = applyTranslations(sourceTree);
+
+    // 5. Điều chỉnh đường dẫn tương đối + lọc #anchor chết cho cả toc.ncx và nav.xhtml
+    const ncxDir = path.posix.dirname(ncxPath);
+    const navDir = path.posix.dirname(navZipPath);
+
+    function rebaseHrefs(nodes: HeadingItem[], fromDir: string, toDir: string): HeadingItem[] {
+      if (fromDir === toDir) return nodes;
+      const normFrom = fromDir === '.' ? '' : fromDir;
+      const normTo = toDir === '.' ? '' : toDir;
+      return nodes.map((node) => {
+        let adjustedHref = node.href;
+        if (adjustedHref) {
+          const [relFile, hash] = adjustedHref.split('#');
+          const targetZipPath = normFrom ? path.posix.join(normFrom, relFile) : relFile;
+          const relTarget = path.posix.relative(normTo || '.', targetZipPath);
+          adjustedHref = hash ? `${relTarget}#${hash}` : relTarget;
+        }
+        return {
+          ...node,
+          href: adjustedHref,
+          children: rebaseHrefs(node.children || [], fromDir, toDir)
+        };
+      });
+    }
+
+    const ncxTreeFinal = TocBuilder.sanitizeTocAnchors(rebaseHrefs(translatedTree, sourceDir, ncxDir), unpacked, ncxDir);
+    const navTreeFinal = TocBuilder.sanitizeTocAnchors(rebaseHrefs(translatedTree, sourceDir, navDir), unpacked, navDir);
+
+    unpacked.setFileString(ncxPath, TocBuilder.generateNcx(ncxTreeFinal, title, bookUid));
+    unpacked.setFileString(navZipPath, TocBuilder.generateNavXhtml(navTreeFinal, title));
+    opfManager.ensureManifestItem('nav', navRelativeHref, 'application/xhtml+xml', 'nav');
+    opfManager.save();
+
+    return {
+      totalHeadings: flatEntries.length,
+      translatedCount: translatedMap.size,
+      navZipPath,
+      ncxZipPath: ncxPath
+    };
   }
 }
 

@@ -469,13 +469,19 @@ export class FootnoteProcessor {
 
   /**
    * Nâng cấp toàn bộ hệ thống chú thích sang chuẩn EPUB 3 Pop-up Footnote
-   * Giúp Kindle, Apple Books, Kobo hiển thị popup nổi thay vì chuyển trang.
+   * Giúp Kindle (KFX/AZW3), Apple Books, Kobo hiển thị popup nổi thay vì chuyển trang.
    */
   static convertToEpub3Popup(unpacked: UnpackedEpub): { convertedRefs: number; convertedDefs: number } {
-    const { refs, defs, footnoteFiles } = this.scanFootnotes(unpacked);
+    const { footnoteFiles } = this.scanFootnotes(unpacked);
     const htmlFiles = unpacked.listFiles().filter((f) => f.endsWith('.html') || f.endsWith('.xhtml'));
+    const cssFiles = unpacked.listFiles().filter((f) => f.endsWith('.css'));
+    const mainCss = cssFiles.find((f) => f.toLowerCase().includes('stylesheet')) || cssFiles[0];
     let convertedRefs = 0;
     let convertedDefs = 0;
+
+    // Lưu mapping theo cả (fileName#targetId) và (targetId) để ưu tiên khớp đúng file backlink gốc
+    const defKeyToRef = new Map<string, { fileName: string; refId: string }>();
+    const defIdToRef = new Map<string, { fileName: string; refId: string }>();
 
     // 1. Cập nhật các file nội dung văn bản chính
     for (const f of htmlFiles) {
@@ -483,11 +489,14 @@ export class FootnoteProcessor {
 
       const content = unpacked.getFileString(f);
       const $ = cheerio.load(content, { xml: { decodeEntities: false } });
+      const fileName = f.split('/').pop() || f;
+      let fileChanged = false;
 
       // Đảm bảo namespace xmlns:epub trên <html>
       const $html = $('html');
       if (!$html.attr('xmlns:epub')) {
         $html.attr('xmlns:epub', 'http://www.idpf.org/2007/ops');
+        fileChanged = true;
       }
 
       $('a[href*="#"]').each((_, el) => {
@@ -508,11 +517,28 @@ export class FootnoteProcessor {
         if (isTargetFootnote) {
           $a.attr('epub:type', 'noteref');
           $a.attr('role', 'doc-noteref');
+
+          // Đảm bảo thẻ <a> gọi chú thích có ID duy nhất dạng fnref_... để Kindle nhận diện liên kết 2 chiều
+          let refId = $a.attr('id');
+          if (!refId || refId === targetId) {
+            const numMatch = targetId.match(/(\d+)$/);
+            refId = numMatch ? `fnref_${numMatch[1]}` : `fnref_${targetId}`;
+            $a.attr('id', refId);
+          }
+
+          defKeyToRef.set(`${fileName}#${targetId}`, { fileName, refId });
+          if (!defIdToRef.has(targetId)) {
+            defIdToRef.set(targetId, { fileName, refId });
+          }
+
           convertedRefs++;
+          fileChanged = true;
         }
       });
 
-      unpacked.setFileString(f, $.xml());
+      if (fileChanged) {
+        unpacked.setFileString(f, $.xml());
+      }
     }
 
     // 2. Cập nhật file chú thích (chuthich.html / notes.xhtml)
@@ -525,18 +551,61 @@ export class FootnoteProcessor {
         $html.attr('xmlns:epub', 'http://www.idpf.org/2007/ops');
       }
 
-      $('p[id], div[id], aside[id], li[id]').each((_, el) => {
+      // Sửa đường dẫn CSS nếu bị sai (ví dụ ../../stylesheet.css khi file nằm ở text/chuthich.html)
+      if (mainCss) {
+        const fnDir = fnFile.includes('/') ? fnFile.slice(0, fnFile.lastIndexOf('/')) : '';
+        const depth = fnDir ? fnDir.split('/').length : 0;
+        const expectedCssHref = `${'../'.repeat(depth)}${mainCss}`;
+        $('link[rel="stylesheet"]').each((_, linkEl) => {
+          const href = $(linkEl).attr('href') || '';
+          if (href.includes('stylesheet.css') && href !== expectedCssHref) {
+            $(linkEl).attr('href', expectedCssHref);
+          }
+        });
+      }
+
+      const defsToConvert = $('p[id], div[id], aside[id], li[id]').toArray();
+      for (const el of defsToConvert) {
         const $el = $(el);
         const id = $el.attr('id');
-        if (!id || id.startsWith('calibre_pb')) return;
+        if (!id || id === 'calibre_link' || id.startsWith('calibre_pb')) continue;
 
-        // Gắn thuộc tính epub:type="footnote" và role="doc-footnote"
-        $el.attr('epub:type', 'footnote');
-        $el.attr('role', 'doc-footnote');
+        // Cập nhật backlink trỏ trực tiếp về thẻ <a id="fnref_..."> (ưu tiên giữ đúng file chương gốc của backlink)
+        const backlink = $el.find('a[href*="#"]').first();
+        if (backlink.length > 0) {
+          const existingHref = backlink.attr('href') || '';
+          const existingFile = existingHref.split('#')[0]?.replace(/^\.\//, '');
+          const refInfo = (existingFile && defKeyToRef.get(`${existingFile}#${id}`)) || defIdToRef.get(id);
+          if (refInfo) {
+            backlink.attr('href', `${refInfo.fileName}#${refInfo.refId}`);
+          }
+          backlink.attr('role', 'doc-backlink');
+          if (backlink.attr('id')?.startsWith('p_')) {
+            backlink.removeAttr('id');
+          }
+        }
+
+        const tagName = ((el as any).tagName || '').toLowerCase();
+        if (tagName === 'aside') {
+          $el.attr('epub:type', 'footnote');
+          $el.attr('role', 'doc-footnote');
+        } else {
+          // Chuyển <p id="chuthich_N">...</p> thành <aside id="chuthich_N" epub:type="footnote" role="doc-footnote"><p>...</p></aside>
+          const innerHtml = $el.html() || '';
+          const asideHtml = `<aside id="${id}" epub:type="footnote" role="doc-footnote"><p>${innerHtml}</p></aside>`;
+          $el.replaceWith(asideHtml);
+        }
         convertedDefs++;
-      });
+      }
 
-      unpacked.setFileString(fnFile, $.xml());
+      // Đảm bảo DOCTYPE HTML5 (EPUB 3) thay cho XHTML 1.1 cũ để Kindle chấp nhận <aside> và epub:type
+      let outputXml = $.xml();
+      outputXml = outputXml.replace(/<!DOCTYPE[^>]*>/i, '<!DOCTYPE html>');
+      if (!/<!DOCTYPE\s+html>/i.test(outputXml)) {
+        outputXml = outputXml.replace(/(<\?xml[^>]*\?>\s*)?/i, '<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n');
+      }
+
+      unpacked.setFileString(fnFile, outputXml);
     }
 
     return { convertedRefs, convertedDefs };

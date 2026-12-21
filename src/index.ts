@@ -28,7 +28,8 @@ program
   .option('-o, --output <path>', 'Đường dẫn file EPUB đầu ra')
   .option('-d, --dir <path>', 'Thư mục làm việc giải nén (có Git tracking)', './workspace')
   .option('-k, --api-key <key>', 'Google Gemini API Key (nếu không set trong .env)')
-  .option('-m, --model <model>', 'Tên Gemini Model', process.env.GEMINI_MODEL || 'gemini-3.6-flash')
+  .option('-m, --model <model>', 'Tên AI Model (ghi đè AGY_MODEL / GEMINI_MODEL)')
+  .option('--provider <name>', 'AI provider sử dụng: agy | gemini (mặc định theo AI_PROVIDER)')
   .option('--start <number>', 'Bắt đầu từ chương thứ mấy (1-based)', '1')
   .option('--limit <number>', 'Giới hạn số lượng chương cần xử lý (để test trước)')
   .option('--no-footnote', 'Bỏ qua nhận diện và xử lý chú thích', false)
@@ -167,24 +168,30 @@ async function main() {
     outputPath = path.join(outputDir, `${baseName}_edited.epub`);
   }
 
-  // 2. Khởi tạo Gemini Client
+  // 2. Khởi tạo AI Client (Antigravity CLI hoặc Gemini API)
+  const effectiveProvider = (options.provider || process.env.AI_PROVIDER || 'gemini').toLowerCase();
   const apiKey = options.apiKey || process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  if (effectiveProvider !== 'agy' && !apiKey && !process.env.GEMINI_API_KEYS) {
     console.error('\n❌ Lỗi: Chưa cung cấp GEMINI_API_KEY!');
     console.error('Bạn có thể:');
     console.error('  1. Tạo file .env và thêm dòng: GEMINI_API_KEY=AIzaSy...');
-    console.error('  2. Hoặc truyền trực tiếp: pnpm start --api-key <key>\n');
+    console.error('  2. Hoặc đặt AI_PROVIDER=agy trong .env để dùng Antigravity CLI');
+    console.error('  3. Hoặc truyền trực tiếp: pnpm start --api-key <key>\n');
     process.exit(1);
   }
 
-  const gemini = new GeminiClient({ apiKey, model: options.model });
+  const gemini = new GeminiClient({
+    apiKey,
+    model: options.model,
+    provider: effectiveProvider === 'agy' ? 'agy' : 'gemini'
+  });
 
   console.log(`\n======================================================`);
   console.log(`📖 BẮT ĐẦU XỬ LÝ EPUB`);
   if (inputPath) console.log(`📖 File gốc: ${path.basename(inputPath)}`);
   else if (existingMeta?.fileName) console.log(`📖 File gốc: ${existingMeta.fileName}`);
   console.log(`📁 Thư mục làm việc: ${workspaceDir}`);
-  console.log(`🤖 Model AI: ${options.model}`);
+  console.log(`🤖 AI Provider: ${gemini.getProvider()} | Model: ${gemini.getModelName()}`);
   console.log(`💾 File xuất dự kiến: ${outputPath}`);
   if (options.dryRun) console.log(`🔍 Chế độ: DRY-RUN (chỉ kiểm tra, không ghi file)`);
   console.log(`======================================================\n`);

@@ -25,7 +25,8 @@ program
   .option('-i, --input <query>', 'Số thứ tự [1-N], tên file hoặc từ khoá file EPUB trong input/')
   .option('-d, --dir <path>', 'Thư mục workspace làm việc giải nén', './workspace')
   .option('-b, --batch-size <number>', 'Số đoạn văn mỗi lần gửi Gemini API (khuyến nghị 35-50)', '40')
-  .option('-m, --model <name>', 'Tên model Gemini sử dụng', process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+  .option('-m, --model <name>', 'Tên model AI sử dụng (ghi đè AGY_MODEL / GEMINI_MODEL)')
+  .option('--provider <name>', 'AI provider sử dụng: agy | gemini (mặc định theo AI_PROVIDER)')
   .option('--fresh', 'Dịch lại từ đầu (xoá cache/checkpoint tiến độ)', false)
   .option('--pack', 'Tự động đóng gói ra file EPUB sau khi dịch xong', false)
   .option('--no-pack', 'Không đóng gói ra file EPUB sau khi dịch', false);
@@ -37,6 +38,8 @@ interface CheckpointData {
   completedFiles: string[];
   totalParagraphsTranslated: number;
   lastUpdated: string;
+  nextNoteIndex?: number;
+  footnotes?: BilingualFootnoteEntry[];
 }
 
 async function main() {
@@ -64,10 +67,16 @@ async function main() {
     await unpackEpubToDir(selected.fullPath, workspaceDir, true);
   }
 
+  // 2. Khởi tạo AI Client (Antigravity CLI hoặc Gemini API)
+  const geminiClient = new GeminiClient({
+    model: options.model,
+    provider: options.provider
+  });
+
   console.log(`\n======================================================`);
   console.log(`🌐 TẠO SÁCH SONG NGỮ ANH - VIỆT (EPUB 3 POP-UP FOOTNOTE)`);
   console.log(`📁 Thư mục: ${workspaceDir}`);
-  console.log(`⚡ Batch size: ${batchSize} đoạn/lần | Model: ${options.model}`);
+  console.log(`⚡ Batch size: ${batchSize} đoạn/lần | Provider: ${geminiClient.getProvider()} | Model: ${geminiClient.getModelName()}`);
   console.log(`======================================================\n`);
 
   const unpacked = loadEpubFromDir(workspaceDir);
@@ -77,9 +86,6 @@ async function main() {
 
   console.log(`📖 Tựa sách gốc: "${pkg.metadata.title}"`);
   console.log(`👤 Tác giả: "${pkg.metadata.creator || 'Chưa rõ'}"`);
-
-  // 2. Khởi tạo Gemini Client
-  const geminiClient = new GeminiClient({ model: options.model });
 
   // 3. Khởi tạo BookContextExtractor và GlossaryManager
   const contextExtractor = new BookContextExtractor(workspaceDir);
@@ -118,8 +124,10 @@ async function main() {
 
   let totalParagraphsInSession = 0;
   let slidingContext: string[] = [];
-  let globalNoteIndex = 1;
-  const allBilingualFootnotes: BilingualFootnoteEntry[] = [];
+  let globalNoteIndex = checkpoint.nextNoteIndex || 1;
+  const allBilingualFootnotes: BilingualFootnoteEntry[] = Array.isArray(checkpoint.footnotes)
+    ? [...checkpoint.footnotes]
+    : [];
 
   // 6. Lặp qua từng chương để dịch
   for (let cIdx = 0; cIdx < translatableChapters.length; cIdx++) {
@@ -234,9 +242,11 @@ async function main() {
 
     unpacked.setFileString(ch.zipPath, updatedHtml);
 
-    // Ghi nhận checkpoint
+    // Ghi nhận checkpoint (bao gồm cả chỉ số và danh sách chú thích để resume không bị trùng ID/mất chú thích)
     checkpoint.completedFiles.push(ch.zipPath);
     checkpoint.totalParagraphsTranslated += paragraphs.length;
+    checkpoint.nextNoteIndex = globalNoteIndex;
+    checkpoint.footnotes = allBilingualFootnotes;
     checkpoint.lastUpdated = new Date().toISOString();
     fs.writeFileSync(checkpointPath, JSON.stringify(checkpoint, null, 2), 'utf-8');
 
@@ -244,12 +254,18 @@ async function main() {
     console.log(`   ✅ Đã hoàn tất và lưu "${fileName}" (Tổng đã dịch: ${checkpoint.totalParagraphsTranslated} đoạn)`);
   }
 
-  // 6.5. Tạo file chuthich.html chuyên biệt chuẩn modal pop-up và đăng ký vào content.opf
+  // 6.5. Tạo file chuthich.html chuyên biệt chuẩn EPUB 3 Pop-up và đăng ký vào content.opf
   if (allBilingualFootnotes.length > 0) {
-    console.log(`\n📚 Đang tạo file chuthich.html với ${allBilingualFootnotes.length} chú thích modal...`);
-    const chuthichHtml = BilingualProcessor.generateChuthichHtml(allBilingualFootnotes);
+    console.log(`\n📚 Đang tạo file chuthich.html với ${allBilingualFootnotes.length} chú thích pop-up EPUB 3...`);
     const firstChapterZip = translatableChapters[0].zipPath;
-    const chuthichZipPath = path.posix.join(path.posix.dirname(firstChapterZip), 'chuthich.html');
+    const chuthichDir = path.posix.dirname(firstChapterZip);
+    const chuthichZipPath = path.posix.join(chuthichDir, 'chuthich.html');
+    const cssFiles = unpacked.listFiles().filter((f) => f.endsWith('.css'));
+    const mainCss = cssFiles.find((f) => f.toLowerCase().includes('stylesheet')) || cssFiles[0];
+    const relativeCssPath = mainCss
+      ? path.posix.relative(chuthichDir === '.' ? '' : chuthichDir, mainCss)
+      : '../stylesheet.css';
+    const chuthichHtml = BilingualProcessor.generateChuthichHtml(allBilingualFootnotes, relativeCssPath);
     unpacked.setFileString(chuthichZipPath, chuthichHtml);
 
     const relativeHrefToOpf = path.posix.relative(opfManager.opfDir || '.', chuthichZipPath);
@@ -281,10 +297,16 @@ async function main() {
   opfManager.setTitle(bilingualTitle);
   opfManager.save();
 
-  // 9. Bảo tồn và đồng bộ Mục lục (TOC)
-  console.log('🧭 Đang bảo tồn và đồng bộ lại Mục lục (nav.xhtml, toc.ncx)...');
-  const tocResult = TocBuilder.preserveAndSyncToc(unpacked, opfManager, bilingualTitle);
-  console.log(`   ✅ Đã bảo tồn và đồng bộ ${tocResult.totalHeadings} mục tiêu đề vào mục lục.`);
+  // 9. Dịch và đồng bộ Mục lục hệ thống (nav.xhtml, toc.ncx) + lọc anchor chết
+  console.log('🧭 Đang dịch và đồng bộ lại Mục lục (nav.xhtml, toc.ncx)...');
+  const tocResult = await TocBuilder.translateAndSyncToc(
+    unpacked,
+    opfManager,
+    geminiClient,
+    glossaryManager.getFormattedForPrompt(),
+    bilingualTitle
+  );
+  console.log(`   ✅ Đã đồng bộ ${tocResult.totalHeadings} mục tiêu đề vào mục lục (dịch ${tocResult.translatedCount}/${tocResult.totalHeadings} mục).`);
 
   // 10. Đóng gói ra file EPUB nếu được yêu cầu
   const shouldPack = options.pack === true;

@@ -24,6 +24,8 @@ export const BILINGUAL_CSS = `
 /* ========================================================
    Quy chuẩn Hiển thị Chú thích Pop-up Modal EPUB
    ======================================================== */
+a[epub\:type="noteref"],
+a[id^="fnref_"],
 a[id^="chuthich_"] {
   text-decoration: none !important;
   color: #1a73e8 !important;
@@ -32,6 +34,8 @@ a[id^="chuthich_"] {
   cursor: pointer;
 }
 
+a[epub\:type="noteref"] sup,
+a[id^="fnref_"] sup,
 a[id^="chuthich_"] sup {
   font-size: 0.75em;
   line-height: 0;
@@ -40,11 +44,13 @@ a[id^="chuthich_"] sup {
   top: -0.4em;
 }
 
+aside[epub\:type="footnote"],
 p[id^="chuthich_"] {
   margin: 0.8em 0;
   line-height: 1.5;
 }
 
+aside[epub\:type="footnote"] a[role="doc-backlink"],
 p[id^="chuthich_"] a[id^="p_"] {
   text-decoration: none !important;
   color: #1a73e8 !important;
@@ -54,6 +60,46 @@ p[id^="chuthich_"] a[id^="p_"] {
 `;
 
 export class BilingualProcessor {
+  /**
+   * Nhận diện trang Mục lục nằm trong nội dung sách (In-book TOC như part0003.html)
+   * để tránh chèn dấu chú thích [*] và giữ nguyên cấu trúc liên kết mục lục.
+   */
+  static isInlineTocPage(htmlContent: string): boolean {
+    const $ = cheerio.load(htmlContent, {
+      xml: { decodeEntities: false }
+    });
+
+    const tocClassCount = $('body p[class*="toc"], body li[class*="toc"], body div[class*="toc"]').length;
+    if (tocClassCount >= 5) return true;
+
+    let totalItems = 0;
+    let linkItems = 0;
+    $('body p, body li').each((_, el) => {
+      const $el = $(el);
+      const text = $el.text().replace(/\s+/g, ' ').trim();
+      if (!text || text.length < 2) return;
+      totalItems++;
+      const internalLink = $el.find('a[href]').filter((__, aEl) => {
+        const href = $(aEl).attr('href') || '';
+        const id = $(aEl).attr('id') || '';
+        return (
+          href.length > 0 &&
+          !href.startsWith('http') &&
+          !href.startsWith('mailto:') &&
+          !href.startsWith('chuthich.html') &&
+          !id.startsWith('fnref_') &&
+          !id.startsWith('chuthich_') &&
+          $(aEl).attr('epub:type') !== 'noteref'
+        );
+      });
+      if (internalLink.length > 0) {
+        linkItems++;
+      }
+    });
+
+    return totalItems >= 5 && linkItems / totalItems >= 0.6;
+  }
+
   /**
    * Trích xuất danh sách các đoạn văn và khối văn bản cần dịch trong file XHTML
    */
@@ -143,6 +189,7 @@ export class BilingualProcessor {
 
     const noteItems: BilingualFootnoteEntry[] = [];
     let currentNoteId = startIndex;
+    const isInlineToc = BilingualProcessor.isInlineTocPage(htmlContent);
 
     // 4. Lấy lại danh sách phần tử DOM tương ứng với paragraphs
     let currentIdx = 0;
@@ -166,26 +213,59 @@ export class BilingualProcessor {
       const originalInfo = originalParagraphs.find((p) => p.idx === pIdx);
 
       if (translatedText && originalInfo) {
-        const noteId = currentNoteId++;
-
-        // Gán id cho đoạn văn: p_1, p_2,...
-        $el.attr('id', `p_${noteId}`);
+        // Bảo tồn các thẻ neo ẩn có ID (như <a id="page_5"/>, <span id="page_267"/>)
+        // để không làm gãy liên kết từ mục lục (toc.ncx / nav.xhtml / in-book TOC)
+        const preservedAnchors: string[] = [];
+        $el.find('a[id]:not([href]), span[id]').each((__, anchorEl) => {
+          const $anchor = $(anchorEl);
+          const anchorId = $anchor.attr('id');
+          if (!anchorId || anchorId.startsWith('fnref_') || anchorId.startsWith('chuthich_')) return;
+          if ($anchor.text().trim() === '') {
+            const tag = ((anchorEl as any).tagName || 'a').toLowerCase();
+            preservedAnchors.push(`<${tag} id="${anchorId}"/>`);
+          }
+        });
+        const anchorPrefix = preservedAnchors.join('');
 
         // Bảo tồn thẻ link gốc nếu có (ví dụ trong trang mục lục in-book TOC)
         const originalLink = $el.find('a[href]').first();
-        const origHref = originalLink.length > 0 && !originalLink.attr('id')?.startsWith('chuthich_') && !originalLink.hasClass('noteref')
-          ? originalLink.attr('href')
-          : undefined;
+        const origHref =
+          originalLink.length > 0 &&
+          !originalLink.attr('id')?.startsWith('chuthich_') &&
+          !originalLink.attr('id')?.startsWith('fnref_') &&
+          !originalLink.hasClass('noteref')
+            ? originalLink.attr('href')
+            : undefined;
+        const origLinkClass = origHref ? originalLink.attr('class') : undefined;
+        const classAttr = origLinkClass ? ` class="${origLinkClass}"` : '';
 
-        if (origHref) {
-          $el.html(`<a href="${origHref}">${translatedText}</a> `);
-        } else {
-          $el.html(translatedText);
+        if (isInlineToc) {
+          // Trang mục lục trong sách: chỉ dịch text hiển thị, giữ nguyên link/class và KHÔNG chèn [*] pop-up
+          if (origHref) {
+            $el.html(`${anchorPrefix}<a href="${origHref}"${classAttr}>${translatedText}</a>`);
+          } else {
+            $el.html(`${anchorPrefix}${translatedText}`);
+          }
+          return;
         }
 
-        // Nối marker chú thích modal chuẩn:
-        // <a id="chuthich_4" href="chuthich.html#chuthich_4"><sup>[*]</sup></a>
-        const markerHtml = `<a id="chuthich_${noteId}" href="chuthich.html#chuthich_${noteId}"><sup>[*]</sup></a>`;
+        const noteId = currentNoteId++;
+
+        // Gán id cho đoạn văn: p_1, p_2,... (chỉ gán nếu chưa có id gốc quan trọng như page_...)
+        if (!$el.attr('id')) {
+          $el.attr('id', `p_${noteId}`);
+        }
+
+        if (origHref) {
+          $el.html(`${anchorPrefix}<a href="${origHref}"${classAttr}>${translatedText}</a> `);
+        } else {
+          $el.html(`${anchorPrefix}${translatedText}`);
+        }
+
+        // Nối marker chú thích chuẩn EPUB 3 Pop-up cho Kindle & Apple Books:
+        // - epub:type="noteref" + role="doc-noteref" để Kindle KFX / Apple Books nhận diện pop-up
+        // - id="fnref_N" duy nhất trên thẻ <a> để backlink trỏ trực tiếp về đúng thẻ gọi (bi-directional link)
+        const markerHtml = `<a id="fnref_${noteId}" epub:type="noteref" role="doc-noteref" href="chuthich.html#chuthich_${noteId}"><sup>[*]</sup></a>`;
         $el.append(markerHtml);
 
         noteItems.push({
@@ -232,22 +312,22 @@ export class BilingualProcessor {
   }
 
   /**
-   * Tạo nội dung file chuthich.html chuyên biệt chuẩn modal pop-up cho Apple Books và Kindle
+   * Tạo nội dung file chuthich.html chuyên biệt chuẩn EPUB 3 Pop-up cho Kindle và Apple Books
    */
   static generateChuthichHtml(
     footnotes: BilingualFootnoteEntry[],
-    relativeCssPath = '../../stylesheet.css'
+    relativeCssPath = '../stylesheet.css'
   ): string {
-    let html = `<?xml version='1.0' encoding='utf-8'?>\n`;
-    html += `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd">\n`;
-    html += `<html xmlns="http://www.w3.org/1999/xhtml">\n`;
+    let html = `<?xml version="1.0" encoding="utf-8"?>\n`;
+    html += `<!DOCTYPE html>\n`;
+    html += `<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en" lang="en">\n`;
     html += `  <head>\n`;
     html += `    <title>Chú thích</title>\n`;
-    html += `    <meta http-equiv="Content-Type" content="text/html; charset=utf-8"/>\n`;
+    html += `    <meta charset="utf-8"/>\n`;
     html += `    <link href="${relativeCssPath}" rel="stylesheet" type="text/css"/>\n`;
     html += `  </head>\n`;
-    html += `  <body class="calibre">\n`;
-    html += `    <div class="calibre4" id="calibre_pb_0"/>\n`;
+    html += `  <body epub:type="backmatter">\n`;
+    html += `    <section epub:type="endnotes" role="doc-endnotes">\n`;
 
     for (const fn of footnotes) {
       let escapedEn = fn.enText
@@ -261,9 +341,10 @@ export class BilingualProcessor {
         escapedEn = escapedEn.replace(/&amp;amp;/g, '&amp;');
       }
 
-      html += `    <p id="chuthich_${fn.id}"><a id="p_${fn.id}" href="${fn.chapterFile}#p_${fn.id}"><sup>[*]</sup></a> ${escapedEn}</p>\n`;
+      html += `      <aside id="chuthich_${fn.id}" epub:type="footnote" role="doc-footnote"><p><a href="${fn.chapterFile}#fnref_${fn.id}" role="doc-backlink"><sup>[*]</sup></a> ${escapedEn}</p></aside>\n`;
     }
 
+    html += `    </section>\n`;
     html += `  </body>\n`;
     html += `</html>\n`;
     return html;
