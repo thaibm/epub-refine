@@ -77,6 +77,8 @@ export interface GlossaryData {
   doNotTranslate: string[];
 }
 
+export type BilingualNoteLang = 'original' | 'translated';
+
 export interface BilingualParagraphItem {
   idx: number;
   originalEn: string;
@@ -89,4 +91,16 @@ export interface BilingualChapterResult {
   authorFootnotes?: { num: string; textVi: string }[];
   newTerms?: Record<string, string>;
   chapterSummary?: string;
+}
+
+export interface CachedChapterTranslation {
+  h1Vi?: string;
+  translatedParagraphs: { idx: number; text: string }[];
+  authorFootnotes?: { num: string; textVi: string }[];
+  updatedAt: string;
+}
+
+export interface BilingualTranslationCache {
+  version: number;
+  chapters: Record<string, CachedChapterTranslation>;
 }

@@ -1,5 +1,5 @@
 import * as cheerio from 'cheerio';
-import type { ParagraphInfo } from './domProcessor.js';
+import type { BilingualNoteLang } from '../types/index.js';
 
 export interface TranslatableParagraph {
   idx: number;
@@ -8,10 +8,17 @@ export interface TranslatableParagraph {
   tagName: string;
 }
 
+export interface AuthorFootnoteSource {
+  num: string;
+  text: string;
+}
+
 export interface BilingualFootnoteEntry {
   id: number;
   chapterFile: string;
-  enText: string;
+  noteText?: string;
+  /** @deprecated Tương thích ngược với checkpoint cũ */
+  enText?: string;
 }
 
 export interface ApplyBilingualResult {
@@ -101,11 +108,12 @@ export class BilingualProcessor {
   }
 
   /**
-   * Trích xuất danh sách các đoạn văn và khối văn bản cần dịch trong file XHTML
+   * Trích xuất danh sách các đoạn văn, tiêu đề H1 và chú thích tác giả cần dịch trong file XHTML
    */
   static extractParagraphs(htmlContent: string): {
     paragraphs: TranslatableParagraph[];
     h1Title?: string;
+    authorNotes: AuthorFootnoteSource[];
   } {
     const $ = cheerio.load(htmlContent, {
       xml: { decodeEntities: false }
@@ -146,11 +154,34 @@ export class BilingualProcessor {
       });
     });
 
-    return { paragraphs, h1Title };
+    // Trích xuất chú thích tác giả gốc (nếu có) để AI dịch đồng bộ
+    const authorNotes: AuthorFootnoteSource[] = [];
+    const seenAuthorNums = new Set<string>();
+    $('aside[epub\\:type="footnote"], p.footnote, div.footnote, li.footnote').each((_, el) => {
+      const $el = $(el);
+      const id = $el.attr('id') || '';
+      if (id.startsWith('chuthich_')) return;
+      const match = id.match(/(\d+)/);
+      if (!match) return;
+      const num = match[1];
+      if (seenAuthorNums.has(num)) return;
+
+      const clone = $el.clone();
+      clone.find('a[role="doc-backlink"], a[href*="#ref"], a.footnote-backlink').remove();
+      const noteText = clone.text().replace(/\s+/g, ' ').trim();
+      if (noteText.length >= 2) {
+        seenAuthorNums.add(num);
+        authorNotes.push({ num, text: noteText });
+      }
+    });
+
+    return { paragraphs, h1Title, authorNotes };
   }
 
   /**
-   * Áp dụng bản dịch tiếng Việt vào DOM, đồng thời chèn thẻ marker chú thích modal Pop-up
+   * Áp dụng nội dung song ngữ vào DOM, đồng thời chèn thẻ marker chú thích modal Pop-up.
+   * - noteLang = 'original' (mặc định): thân đoạn là bản dịch tiếng Việt, chú thích [*] là bản gốc.
+   * - noteLang = 'translated': giữ nguyên bản gốc (bảo toàn 100% HTML), chú thích [*] là bản dịch tiếng Việt.
    */
   static applyBilingualContent(
     htmlContent: string,
@@ -159,7 +190,8 @@ export class BilingualProcessor {
     originalParagraphs: TranslatableParagraph[],
     startIndex = 1,
     h1Vi?: string,
-    authorFootnotes?: { num: string; textVi: string }[]
+    authorFootnotes?: { num: string; textVi: string }[],
+    noteLang: BilingualNoteLang = 'original'
   ): ApplyBilingualResult {
     const $ = cheerio.load(htmlContent, {
       xml: { decodeEntities: false }
@@ -171,13 +203,31 @@ export class BilingualProcessor {
       $html.attr('xmlns:epub', 'http://www.idpf.org/2007/ops');
     }
 
-    // 2. Cập nhật tiêu đề H1 nếu có bản dịch
+    const noteItems: BilingualFootnoteEntry[] = [];
+    let currentNoteId = startIndex;
+    const isInlineToc = BilingualProcessor.isInlineTocPage(htmlContent);
+
+    // 2. Xử lý tiêu đề H1 theo chế độ noteLang
     if (h1Vi && h1Vi.trim()) {
       const h1El = $('h1').first();
       if (h1El.length > 0) {
-        const originalH1 = h1El.text().trim();
-        h1El.attr('data-original-title', originalH1);
-        h1El.text(h1Vi.trim());
+        if (noteLang === 'translated') {
+          // Giữ nguyên H1 gốc, gắn thêm chú thích [*] chứa bản dịch tiếng Việt
+          if (!isInlineToc) {
+            const noteId = currentNoteId++;
+            const markerHtml = `<a id="fnref_${noteId}" epub:type="noteref" role="doc-noteref" href="chuthich.html#chuthich_${noteId}"><sup>[*]</sup></a>`;
+            h1El.append(markerHtml);
+            noteItems.push({
+              id: noteId,
+              chapterFile: chapterFileName,
+              noteText: h1Vi.trim()
+            });
+          }
+        } else {
+          const originalH1 = h1El.text().trim();
+          h1El.attr('data-original-title', originalH1);
+          h1El.text(h1Vi.trim());
+        }
       }
     }
 
@@ -186,10 +236,6 @@ export class BilingualProcessor {
     for (const t of translations) {
       transMap.set(t.idx, t.text.trim());
     }
-
-    const noteItems: BilingualFootnoteEntry[] = [];
-    let currentNoteId = startIndex;
-    const isInlineToc = BilingualProcessor.isInlineTocPage(htmlContent);
 
     // 4. Lấy lại danh sách phần tử DOM tương ứng với paragraphs
     let currentIdx = 0;
@@ -213,6 +259,28 @@ export class BilingualProcessor {
       const originalInfo = originalParagraphs.find((p) => p.idx === pIdx);
 
       if (translatedText && originalInfo) {
+        if (noteLang === 'translated') {
+          // Chế độ bản gốc là chính: trang mục lục giữ nguyên gốc không chèn [*]
+          if (isInlineToc) return;
+
+          const noteId = currentNoteId++;
+          if (!$el.attr('id')) {
+            $el.attr('id', `p_${noteId}`);
+          }
+
+          // Giữ nguyên 100% HTML gốc của đoạn, chỉ nối marker chú thích [*] ở cuối
+          const markerHtml = `<a id="fnref_${noteId}" epub:type="noteref" role="doc-noteref" href="chuthich.html#chuthich_${noteId}"><sup>[*]</sup></a>`;
+          $el.append(markerHtml);
+
+          noteItems.push({
+            id: noteId,
+            chapterFile: chapterFileName,
+            noteText: translatedText
+          });
+          return;
+        }
+
+        // Chế độ mặc định (noteLang === 'original'): bản dịch là nội dung chính, bản gốc là chú thích [*]
         // Bảo tồn các thẻ neo ẩn có ID (như <a id="page_5"/>, <span id="page_267"/>)
         // để không làm gãy liên kết từ mục lục (toc.ncx / nav.xhtml / in-book TOC)
         const preservedAnchors: string[] = [];
@@ -271,7 +339,7 @@ export class BilingualProcessor {
         noteItems.push({
           id: noteId,
           chapterFile: chapterFileName,
-          enText: originalInfo.text
+          noteText: originalInfo.text
         });
       }
     });
@@ -286,15 +354,38 @@ export class BilingualProcessor {
       $('aside[epub\\:type="footnote"], p.footnote, div.footnote, li.footnote').each((_, el) => {
         const $el = $(el);
         const id = $el.attr('id') || '';
+        if (id.startsWith('chuthich_')) return;
         const match = id.match(/(\d+)/);
         if (match) {
           const num = match[1];
           const textVi = authorMap.get(num);
           if (textVi) {
-            const backlink = $el.find('a[role="doc-backlink"], a[href*="#ref"], a.footnote-backlink').clone();
-            $el.text(`${num}. ${textVi} `);
-            if (backlink.length > 0) {
-              $el.append(backlink);
+            if (noteLang === 'translated') {
+              // Giữ nguyên chú thích tác giả gốc, gắn thêm marker [*] chứa bản dịch tiếng Việt
+              const noteId = currentNoteId++;
+              const markerHtml = `<a id="fnref_${noteId}" epub:type="noteref" role="doc-noteref" href="chuthich.html#chuthich_${noteId}"><sup>[*]</sup></a>`;
+              const backlink = $el.find('a[role="doc-backlink"], a[href*="#ref"], a.footnote-backlink').first();
+              if (backlink.length > 0) {
+                backlink.before(`${markerHtml} `);
+              } else {
+                const lastP = $el.children('p').last();
+                if (lastP.length > 0) {
+                  lastP.append(markerHtml);
+                } else {
+                  $el.append(markerHtml);
+                }
+              }
+              noteItems.push({
+                id: noteId,
+                chapterFile: chapterFileName,
+                noteText: textVi.trim()
+              });
+            } else {
+              const backlink = $el.find('a[role="doc-backlink"], a[href*="#ref"], a.footnote-backlink').clone();
+              $el.text(`${num}. ${textVi} `);
+              if (backlink.length > 0) {
+                $el.append(backlink);
+              }
             }
           }
         }
@@ -316,11 +407,13 @@ export class BilingualProcessor {
    */
   static generateChuthichHtml(
     footnotes: BilingualFootnoteEntry[],
-    relativeCssPath = '../stylesheet.css'
+    relativeCssPath = '../stylesheet.css',
+    noteLang: BilingualNoteLang = 'original'
   ): string {
+    const htmlLang = noteLang === 'translated' ? 'vi' : 'en';
     let html = `<?xml version="1.0" encoding="utf-8"?>\n`;
     html += `<!DOCTYPE html>\n`;
-    html += `<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="en" lang="en">\n`;
+    html += `<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${htmlLang}" lang="${htmlLang}">\n`;
     html += `  <head>\n`;
     html += `    <title>Chú thích</title>\n`;
     html += `    <meta charset="utf-8"/>\n`;
@@ -330,18 +423,19 @@ export class BilingualProcessor {
     html += `    <section epub:type="endnotes" role="doc-endnotes">\n`;
 
     for (const fn of footnotes) {
-      let escapedEn = fn.enText
+      const rawNote = fn.noteText ?? fn.enText ?? '';
+      let escapedNote = rawNote
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
 
-      while (escapedEn.includes('&amp;amp;')) {
-        escapedEn = escapedEn.replace(/&amp;amp;/g, '&amp;');
+      while (escapedNote.includes('&amp;amp;')) {
+        escapedNote = escapedNote.replace(/&amp;amp;/g, '&amp;');
       }
 
-      html += `      <aside id="chuthich_${fn.id}" epub:type="footnote" role="doc-footnote"><p><a href="${fn.chapterFile}#fnref_${fn.id}" role="doc-backlink"><sup>[*]</sup></a> ${escapedEn}</p></aside>\n`;
+      html += `      <aside id="chuthich_${fn.id}" epub:type="footnote" role="doc-footnote"><p><a href="${fn.chapterFile}#fnref_${fn.id}" role="doc-backlink"><sup>[*]</sup></a> ${escapedNote}</p></aside>\n`;
     }
 
     html += `    </section>\n`;

@@ -134,7 +134,11 @@ p[id^="chuthich_"] a[id^="p_"] {
     const isMainStylesheet =
       lower.includes('stylesheet') || lower.includes('main') || lower.includes('style') || cssFiles.length === 1;
 
-    if (isMainStylesheet && !css.includes('.chapter-footnotes-section')) {
+    if (
+      isMainStylesheet &&
+      !css.includes('Quy chuẩn Hiển thị Chú thích Pop-up Modal EPUB') &&
+      !css.includes('a[epub\\:type="noteref"]')
+    ) {
       css += `\n${bilingualCssToInject}\n`;
       unpacked.setFileString(cssFile, css);
       anyModified = true;
