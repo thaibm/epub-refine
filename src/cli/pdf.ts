@@ -124,13 +124,27 @@ async function main() {
   // Luồng PDF số: dựng cấu trúc theo bookmark/link của chính tài liệu
   if (classification.type === 'digital') {
     const digital = extraction as PdfDigitalExtraction;
+    const pageScale =
+      classification.totalPages > 0 && digital.totalPages > classification.totalPages
+        ? Math.round(digital.totalPages / classification.totalPages)
+        : 1;
+    const logicalStartPage = (startPage - 1) * pageScale + 1;
+    const logicalEndPage = Math.min(digital.totalPages, endPage * pageScale);
+    if (pageScale > 1) {
+      console.log(`   📖 Phát hiện PDF dàn ${pageScale} trang/tờ -> tách thành ${digital.totalPages} trang logic.`);
+    }
+
     console.log(`\n📑 [2.5/4] Đang đọc cấu trúc mục lục (bookmark, link, mục lục in)...`);
     const navigation = buildDigitalNavigation(digital);
 
     if (navigation.source !== 'none') {
       console.log(`   ✅ Nguồn mục lục: ${navigation.source} (${navigation.entries.length} mục)`);
       console.log(`\n🧹 [3/4] Đang lọc lề trang, dựng đoạn văn và tách theo mục lục...`);
-      const result = structureDigitalBook(digital, navigation, { startPage, endPage, fallbackTitle: bookTitle });
+      const result = structureDigitalBook(digital, navigation, {
+        startPage: logicalStartPage,
+        endPage: logicalEndPage,
+        fallbackTitle: bookTitle
+      });
 
       chapters = result.chapters;
       finalTitle = options.title || result.metadata.title;
@@ -160,7 +174,10 @@ async function main() {
       printDigitalReport(result.report, navigation, scratchDir, selectedPdf.baseName);
     } else {
       console.log(`   ℹ️ Tài liệu không có bookmark, link hay mục lục in, dùng thuật toán tách chương theo nội dung.`);
-      extraction = { ...extraction, pages: extraction.pages.filter((p) => p.pageNumber >= startPage && p.pageNumber <= endPage) };
+      extraction = {
+        ...extraction,
+        pages: extraction.pages.filter((p) => p.pageNumber >= logicalStartPage && p.pageNumber <= logicalEndPage)
+      };
     }
   }
 
@@ -263,6 +280,21 @@ function printDigitalReport(
   }
   if (report.pagesWithInlineImages.length > 0) {
     console.warn(`   ⚠️ Các trang có hình chưa được đưa vào EPUB: ${report.pagesWithInlineImages.join(', ')}`);
+  }
+
+  if (report.pagesWithTables.length > 0) {
+    console.log(`   📋 Đã dựng bảng ở các trang: ${report.pagesWithTables.join(', ')}`);
+  }
+  if (report.pagesWithRenderedRegions.length > 0) {
+    const pages = report.pagesWithRenderedRegions.map(({ page, kind }) => (kind === 'figure' ? `${page}` : `${page} (${kind === 'form' ? 'biểu mẫu' : 'bảng'})`));
+    console.log(`   📐 Đã chụp thành ảnh ở các trang: ${pages.join(', ')}`);
+  }
+  if (report.pagesWithUnhandledDrawings.length > 0) {
+    console.warn(`   ⚠️ Các trang có khung hoặc nét vẽ chưa đưa vào EPUB, nên kiểm tra lại: ${report.pagesWithUnhandledDrawings.join(', ')}`);
+  }
+
+  if (report.pagesWithUnresolvedColumns.length > 0) {
+    console.warn(`   ⚠️ Sách dàn nhiều cột: ${report.pagesWithUnresolvedColumns.length} trang được giữ làm chữ thường, thứ tự chữ có thể lẫn giữa các cột (danh sách trang trong báo cáo).`);
   }
 
   const reportPath = path.join(scratchDir, `pdf_report_${baseName}.json`);

@@ -735,7 +735,7 @@ export class FootnoteProcessor {
       const notes: { num: string; text: string }[] = [];
 
       // 1. Quét định nghĩa chú thích trong bảng <table> ở cuối file (rất phổ biến trong sách Calibre / OCR)
-      $('table').each((_, tbl) => {
+      $('table').not('.pdf-table').each((_, tbl) => {
         const rows = $(tbl).find('tr');
         let matchedInTable = 0;
         const currentTableNotes: { num: string; text: string }[] = [];
@@ -857,7 +857,7 @@ export class FootnoteProcessor {
       let headerEl: any = null;
 
       // 1. Quét chú thích dạng <table>
-      $('table').each((_, tbl) => {
+      $('table').not('.pdf-table').each((_, tbl) => {
         const rows = $(tbl).find('tr');
         let matchedInTable = 0;
         const currentDefs: NoteItem[] = [];

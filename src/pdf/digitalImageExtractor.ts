@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import type { VectorPath } from './digitalRegions.js';
 import type { PdfExtractedImage } from './types.js';
 
 const MIN_PT_SIZE = 45;
@@ -31,6 +32,123 @@ function multiplyMatrix(a: Matrix, b: Matrix): Matrix {
     a[0] * b[4] + a[2] * b[5] + a[4],
     a[1] * b[4] + a[3] * b[5] + a[5]
   ];
+}
+
+/** Khung bao của mọi nét vẽ nhìn thấy được trên trang, bỏ các path chỉ dùng để cắt (clip) và mảng tô trắng */
+export function collectVectorPaths(
+  operators: { fnArray: number[]; argsArray: any[] },
+  ops: Record<string, number>,
+  pageHeight: number,
+  viewportTransform: Matrix
+): VectorPath[] {
+  const result: VectorPath[] = [];
+  const stack: { ctm: Matrix; fill: string }[] = [];
+  let ctm: Matrix = [1, 0, 0, 1, 0, 0];
+  let fill = '#000000';
+  const fillOnly = new Set([ops.fill, ops.eoFill]);
+
+  for (let i = 0; i < operators.fnArray.length; i++) {
+    const fn = operators.fnArray[i];
+    const args = operators.argsArray[i];
+    if (fn === ops.save) {
+      stack.push({ ctm, fill });
+    } else if (fn === ops.restore || fn === ops.paintFormXObjectEnd) {
+      const state = stack.pop();
+      if (state) ({ ctm, fill } = state);
+    } else if (fn === ops.paintFormXObjectBegin) {
+      stack.push({ ctm, fill });
+      if (args?.[0]) ctm = multiplyMatrix(ctm, args[0] as Matrix);
+    } else if (fn === ops.transform) {
+      ctm = multiplyMatrix(ctm, args as Matrix);
+    } else if (fn === ops.setFillRGBColor) {
+      fill = String(args?.[0]).toLowerCase();
+    } else if (fn === ops.constructPath) {
+      const [paint, data, minMax] = args as [number, any[], ArrayLike<number> | null];
+      if (paint === ops.endPath || !minMax || !Number.isFinite(minMax[0])) continue;
+      if (fillOnly.has(paint) && fill === '#ffffff') continue;
+      const m = multiplyMatrix(viewportTransform, ctm);
+      for (const shape of splitSubpaths(data?.[0], minMax)) {
+        const [bx0, by0, bx1, by1] = shape.bounds;
+        const xs: number[] = [];
+        const ys: number[] = [];
+        for (const px of [bx0, bx1]) {
+          for (const py of [by0, by1]) {
+            xs.push(m[0] * px + m[2] * py + m[4]);
+            ys.push(pageHeight - (m[1] * px + m[3] * py + m[5]));
+          }
+        }
+        result.push({
+          x0: Math.min(...xs),
+          y0: Math.min(...ys),
+          x1: Math.max(...xs),
+          y1: Math.max(...ys),
+          rectilinear: shape.rectilinear,
+          diagonal: shape.diagonal
+        });
+      }
+    }
+  }
+  return result;
+}
+
+const MAX_SUBPATHS = 40;
+
+interface PathShape {
+  bounds: [number, number, number, number];
+  rectilinear: boolean;
+  diagonal: boolean;
+}
+
+/**
+ * Tách một path thành các nét con (mỗi moveTo là một nét) vì một path có thể vẽ nhiều hình ở xa nhau.
+ * Dữ liệu của PDF.js: 0 = moveTo(x,y), 1 = lineTo(x,y), 2 = curveTo(6 số), 3 = quadratic(4 số), 4 = closePath
+ */
+function splitSubpaths(path: ArrayLike<number> | null | undefined, minMax: ArrayLike<number>): PathShape[] {
+  const whole: [number, number, number, number] = [minMax[0], minMax[1], minMax[2], minMax[3]];
+  const unknown: PathShape[] = [{ bounds: whole, rectilinear: false, diagonal: false }];
+  if (!path || typeof path.length !== 'number') return unknown;
+
+  const shapes: (PathShape & { curved: boolean })[] = [];
+  let x = 0;
+  let y = 0;
+  for (let i = 0; i < path.length; ) {
+    const op = path[i++];
+    if (op === 4) continue;
+    const size = [2, 2, 6, 4][op];
+    if (size === undefined) return unknown;
+    if (op === 0) {
+      shapes.push({ bounds: [Infinity, Infinity, -Infinity, -Infinity], rectilinear: true, diagonal: false, curved: false });
+    }
+    const shape = shapes[shapes.length - 1];
+    if (!shape) return unknown;
+    for (let k = 0; k < size; k += 2) {
+      const [px, py] = [path[i + k], path[i + k + 1]];
+      shape.bounds = [
+        Math.min(shape.bounds[0], px),
+        Math.min(shape.bounds[1], py),
+        Math.max(shape.bounds[2], px),
+        Math.max(shape.bounds[3], py)
+      ];
+    }
+    const nx = path[i + size - 2];
+    const ny = path[i + size - 1];
+    if (op >= 2) shape.curved = true;
+    else if (op === 1 && Math.abs(nx - x) > 0.5 && Math.abs(ny - y) > 0.5) shape.diagonal = true;
+    i += size;
+    x = nx;
+    y = ny;
+  }
+
+  const summary = {
+    rectilinear: shapes.every((s) => !s.curved && !s.diagonal),
+    diagonal: shapes.some((s) => s.diagonal) && !shapes.some((s) => s.curved)
+  };
+  if (shapes.length === 0 || shapes.length > MAX_SUBPATHS) return [{ bounds: whole, ...summary }];
+  return shapes.map(({ bounds, curved, diagonal }) => ({
+    bounds,
+    rectilinear: !curved && !diagonal,
+    diagonal: diagonal && !curved
+  }));
 }
 
 function isContainedIn(inner: RawImagePlacement, outer: RawImagePlacement): boolean {
@@ -229,7 +347,8 @@ export async function extractImagesFromDigitalPage(
   pageNumber: number,
   pageWidth: number,
   pageHeight: number,
-  outDir: string
+  outDir: string,
+  viewportTransform?: Matrix
 ): Promise<PdfExtractedImage[]> {
   const placements: RawImagePlacement[] = [];
   const stack: Matrix[] = [];
@@ -246,12 +365,20 @@ export async function extractImagesFromDigitalPage(
     } else if (fn === ops.transform) {
       ctm = multiplyMatrix(ctm, args as Matrix);
     } else if (fn === ops.paintImageXObject || fn === ops.paintInlineImageXObject) {
-      const w = Math.hypot(ctm[0], ctm[1]);
-      const h = Math.hypot(ctm[2], ctm[3]);
+      const m = viewportTransform ? multiplyMatrix(viewportTransform, ctm) : ctm;
+      const corners: [number, number][] = [
+        [m[4], m[5]],
+        [m[4] + m[0], m[5] + m[1]],
+        [m[4] + m[2], m[5] + m[3]],
+        [m[4] + m[0] + m[2], m[5] + m[1] + m[3]]
+      ];
+      const xs = corners.map(([cx]) => cx);
+      const ys = corners.map(([, cy]) => (viewportTransform ? pageHeight - cy : cy));
+      const x = Math.min(...xs);
+      const y = Math.min(...ys);
+      const w = Math.max(...xs) - x;
+      const h = Math.max(...ys) - y;
       if (w < MIN_PT_SIZE || h < MIN_PT_SIZE) continue;
-
-      const x = Math.min(ctm[4], ctm[4] + ctm[0]);
-      const y = Math.min(ctm[5], ctm[5] + ctm[3]);
 
       if (fn === ops.paintImageXObject && typeof args[0] === 'string') {
         placements.push({ name: args[0], x, y, w, h });

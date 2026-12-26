@@ -97,6 +97,19 @@ blockquote {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
 }
 
+table.pdf-table {
+  width: 100%;
+  margin: 1em 0;
+  border-collapse: collapse;
+}
+
+table.pdf-table th, table.pdf-table td {
+  padding: 0.4em 0.6em;
+  border: 1px solid #bbb;
+  text-align: left;
+  vertical-align: top;
+}
+
 .footnotes {
   margin-top: 2em;
   padding-top: 1em;

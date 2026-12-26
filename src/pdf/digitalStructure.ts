@@ -6,6 +6,7 @@ import type {
   PdfDigitalLine,
   PdfDigitalNavigation,
   PdfDigitalPage,
+  PdfDigitalTable,
   PdfExtractedImage,
   PdfNavEntry,
   PdfTocRegion
@@ -36,6 +37,14 @@ export interface DigitalStructureReport {
   removedMarginSamples: string[];
   extractedImagesCount: number;
   pagesWithInlineImages: number[];
+  /** Trang có hình vẽ, biểu mẫu hoặc bảng được chụp thành ảnh */
+  pagesWithRenderedRegions: { page: number; kind: string }[];
+  /** Trang có bảng được dựng lại thành <table> */
+  pagesWithTables: number[];
+  /** Trang có nét vẽ hoặc khung chưa đưa được vào EPUB, cần kiểm tra bằng mắt */
+  pagesWithUnhandledDrawings: number[];
+  /** Trang nhiều cột giữ làm chữ thường, thứ tự chữ có thể lẫn */
+  pagesWithUnresolvedColumns: number[];
 }
 
 export interface DigitalStructureResult {
@@ -123,31 +132,62 @@ function findMarginLines(pages: PdfDigitalPage[], entries: PdfNavEntry[]): Set<P
     return `${Math.round(line.baseline)}|${normalizeTextForMatching(line.text).replace(/\d+/g, '#')}`;
   };
 
+  const edgeLinesOf = (page: PdfDigitalPage): PdfDigitalLine[] => {
+    const edges = new Set<PdfDigitalLine>();
+    if (page.lines.length === 0) return [];
+    edges.add(page.lines[0]);
+    if (page.lines.length >= 2) edges.add(page.lines[page.lines.length - 1]);
+    if (page.lines.length >= 3) edges.add(page.lines[page.lines.length - 2]);
+    return [...edges];
+  };
+
   const counts = new Map<string, number>();
   for (const page of pages) {
-    const edges = new Set([page.lines[0], page.lines[page.lines.length - 1]].filter(Boolean));
-    for (const line of edges) {
+    for (const line of edgeLinesOf(page)) {
       const key = edgeKey(line);
       counts.set(key, (counts.get(key) || 0) + 1);
     }
   }
 
   const threshold = Math.max(3, Math.ceil(pages.length * 0.03));
-  const isHeadingLine = (line: PdfDigitalLine) =>
-    entries.some(
-      (entry) =>
-        entry.page === line.pageNumber &&
-        line.baseline <= entry.y + 2 &&
-        line.baseline >= Math.min(entry.y, line.baseline + 40) - 40
-    );
+  // Chỉ giữ dòng thực sự là (một phần) tiêu đề; số trang nằm dưới tiêu đề vẫn phải bị loại
+  const isHeadingLine = (line: PdfDigitalLine) => {
+    const text = normalizeTextForMatching(line.text);
+    return entries.some((entry) => {
+      if (entry.page !== line.pageNumber) return false;
+      const title = normalizeTextForMatching(entry.title);
+      if (!/\p{L}{2}/u.test(text)) return text === title && Math.abs(line.baseline - entry.y) <= 40;
+      return title.includes(text) || text.includes(title);
+    });
+  };
+
+  // Số trang La Mã ở phần đầu sách quá ít để tự lặp lại, nhưng nằm cùng vị trí với số trang thường
+  const numericPattern = (line: PdfDigitalLine) =>
+    line.text
+      .trim()
+      .split(/\s+/)
+      .map((token) => (/^[\divxl/.-]+$/i.test(token) ? '#' : token))
+      .join(' ');
+  const isNumeric = (pattern: string) => /^#(?: #)*$/.test(pattern);
+  const folios = new Map<string, number[]>();
+  for (const page of pages) {
+    for (const line of edgeLinesOf(page)) {
+      const pattern = numericPattern(line).replace(/#(?: #)+/g, '# #');
+      if (!isNumeric(pattern) || (counts.get(edgeKey(line)) || 0) < threshold) continue;
+      folios.set(pattern, [...(folios.get(pattern) || []), line.baseline]);
+    }
+  }
+  const isFolio = (line: PdfDigitalLine) => {
+    const pattern = numericPattern(line).replace(/#(?: #)+/g, '# #');
+    return (folios.get(pattern) || []).some((y) => Math.abs(y - line.baseline) <= 24);
+  };
 
   const margin = new Set<PdfDigitalLine>();
   for (const page of pages) {
-    const edges = new Set([page.lines[0], page.lines[page.lines.length - 1]].filter(Boolean));
-    for (const line of edges) {
+    for (const line of edgeLinesOf(page)) {
       const isPageNumber = /^\d{1,4}$/.test(line.text) && parseInt(line.text, 10) === page.pageNumber;
       const repeats = (counts.get(edgeKey(line)) || 0) >= threshold;
-      if (isPageNumber || (repeats && !isHeadingLine(line))) margin.add(line);
+      if (isPageNumber || ((repeats || isFolio(line)) && !isHeadingLine(line))) margin.add(line);
     }
   }
   return margin;
@@ -375,20 +415,48 @@ function splitLineAfterPrefix(line: PdfDigitalLine, prefix: string): PdfDigitalL
   return null;
 }
 
-interface PositionedImage {
-  image: PdfExtractedImage;
+/** Khối không phải dòng chữ (ảnh hoặc bảng), chèn vào thân sách theo vị trí trên trang */
+interface PositionedBlock {
+  image?: PdfExtractedImage;
+  table?: PdfDigitalTable;
   pageNumber: number;
   baseline: number;
 }
 
 function renderImageHtml(img: PdfExtractedImage): string {
-  const alt = img.alt || `Hình minh hoạ trang ${img.pageNumber}`;
+  const name = img.kind === 'form' ? 'Biểu mẫu' : img.kind === 'table' ? 'Bảng' : 'Hình minh hoạ';
+  const alt = `${name} trang ${img.pageNumber}${img.alt ? `: ${img.alt}` : ''}`;
   return `<div class="photo-plate"><img src="images/${escapeXml(img.fileName)}" alt="${escapeXml(alt)}"/></div>`;
+}
+
+function renderTableHtml(tables: PdfDigitalTable[]): string {
+  const rows: PdfDigitalLine[][][] = [];
+  tables.forEach((table, index) => {
+    table.rows.forEach((row, rowIndex) => {
+      const previous = rows[rows.length - 1];
+      // Hàng bị ngắt sang trang sau: ô đầu trống nghĩa là vẫn đang ở hàng trước
+      if (index > 0 && rowIndex === 0 && previous && row[0].length === 0) {
+        row.forEach((cell, c) => (previous[c] = [...previous[c], ...cell]));
+      } else {
+        rows.push(row.map((cell) => [...cell]));
+      }
+    });
+  });
+
+  const isHeader =
+    rows.length > 1 &&
+    rows[0].every((cell) => cell.length > 0 && cell.every((l) => l.spans.every((s) => s.bold || s.italic))) &&
+    !rows[1].every((cell) => cell.every((l) => l.spans.every((s) => s.bold || s.italic)));
+  const html = rows.map((row, index) => {
+    const tag = isHeader && index === 0 ? 'th' : 'td';
+    return `<tr>${row.map((cell) => `<${tag}>${renderRuns(blockRuns({ lines: cell }))}</${tag}>`).join('')}</tr>`;
+  });
+  return `<table class="pdf-table">\n<tbody>\n${html.join('\n')}\n</tbody>\n</table>`;
 }
 
 function renderLinesWithImages(
   lines: PdfDigitalLine[],
-  images: PositionedImage[],
+  images: PositionedBlock[],
   metrics: Metrics,
   asDisplayPages = false
 ): string {
@@ -398,16 +466,22 @@ function renderLinesWithImages(
 
   type Item =
     | { kind: 'line'; pageNumber: number; baseline: number; line: PdfDigitalLine }
-    | { kind: 'image'; pageNumber: number; baseline: number; image: PdfExtractedImage };
+    | { kind: 'block'; pageNumber: number; baseline: number; block: PositionedBlock };
 
   const items: Item[] = [
     ...lines.map((line) => ({ kind: 'line' as const, pageNumber: line.pageNumber, baseline: line.baseline, line })),
-    ...images.map((img) => ({ kind: 'image' as const, pageNumber: img.pageNumber, baseline: img.baseline, image: img.image }))
+    ...images.map((block) => ({ kind: 'block' as const, pageNumber: block.pageNumber, baseline: block.baseline, block }))
   ];
   items.sort((a, b) => a.pageNumber - b.pageNumber || b.baseline - a.baseline);
 
   const chunks: string[] = [];
   let pendingLines: PdfDigitalLine[] = [];
+  let pendingTables: PdfDigitalTable[] = [];
+
+  const flushTables = () => {
+    if (pendingTables.length > 0) chunks.push(renderTableHtml(pendingTables));
+    pendingTables = [];
+  };
 
   const flushLines = () => {
     if (pendingLines.length === 0) return;
@@ -420,13 +494,25 @@ function renderLinesWithImages(
 
   for (const item of items) {
     if (item.kind === 'line') {
+      flushTables();
       pendingLines.push(item.line);
-    } else {
-      flushLines();
-      chunks.push(renderImageHtml(item.image));
+      continue;
+    }
+    flushLines();
+    const { table, image } = item.block;
+    if (table) {
+      // Bảng liền mạch qua trang sau, cùng số cột thì nối làm một
+      const last = pendingTables[pendingTables.length - 1];
+      const continues = last && table.pageNumber === last.pageNumber + 1 && table.rows[0].length === last.rows[0].length;
+      if (!continues) flushTables();
+      pendingTables.push(table);
+    } else if (image) {
+      flushTables();
+      chunks.push(renderImageHtml(image));
     }
   }
   flushLines();
+  flushTables();
 
   return chunks.join('\n');
 }
@@ -630,7 +716,15 @@ function buildReport(
           page.pageNumber !== backCoverPage &&
           (!page.images || page.images.length === 0)
       )
-      .map((page) => page.pageNumber)
+      .map((page) => page.pageNumber),
+    pagesWithRenderedRegions: extraction.pages.flatMap((page) =>
+      (page.images || [])
+        .filter((img) => img.kind && img.kind !== 'bitmap')
+        .map((img) => ({ page: page.pageNumber, kind: img.kind as string }))
+    ),
+    pagesWithTables: extraction.pages.filter((page) => page.tables?.length).map((page) => page.pageNumber),
+    pagesWithUnhandledDrawings: extraction.pages.filter((page) => page.hasUnhandledDrawing).map((page) => page.pageNumber),
+    pagesWithUnresolvedColumns: extraction.pages.filter((page) => page.hasUnresolvedColumns).map((page) => page.pageNumber)
   };
 }
 
@@ -669,7 +763,7 @@ export function structureDigitalBook(
   const metrics = computeMetrics(contentLines);
 
   // Thu thập toàn bộ hình minh hoạ nội dung (loại trừ bìa trước/sau và vùng mục lục)
-  const allContentImages: PositionedImage[] = [];
+  const allContentImages: PositionedBlock[] = [];
   for (const page of pages) {
     if (page.pageNumber === coverPage || page.pageNumber === backCoverPage) continue;
     if (page.pageNumber < options.startPage || page.pageNumber > options.endPage) continue;
@@ -682,12 +776,15 @@ export function structureDigitalBook(
       if (inToc) continue;
       allContentImages.push({ image: img, pageNumber: page.pageNumber, baseline });
     }
+    for (const table of page.tables || []) {
+      allContentImages.push({ table, pageNumber: page.pageNumber, baseline: table.top });
+    }
   }
   allContentImages.sort((a, b) => a.pageNumber - b.pageNumber || b.baseline - a.baseline);
   let imageCursor = 0;
 
-  const takeImagesBefore = (boundary?: { pageNumber: number; baseline: number }): PositionedImage[] => {
-    const taken: PositionedImage[] = [];
+  const takeImagesBefore = (boundary?: { pageNumber: number; baseline: number }): PositionedBlock[] => {
+    const taken: PositionedBlock[] = [];
     while (imageCursor < allContentImages.length) {
       const img = allContentImages[imageCursor];
       if (
@@ -789,7 +886,9 @@ export function structureDigitalBook(
     });
   }
 
-  const sourceLines = originalLines.filter(inRange);
+  // Chữ trong bảng không nằm trong dòng thường, phải cộng lại để phép kiểm tra không bỏ sót
+  const tableLines = allContentImages.flatMap((block) => block.table?.rows.flat(2) ?? []);
+  const sourceLines = [...originalLines, ...tableLines].filter(inRange);
   const report = buildReport(
     navigation,
     located,
@@ -799,7 +898,7 @@ export function structureDigitalBook(
     extraction,
     coverPage,
     backCoverPage,
-    imageCursor
+    allContentImages.filter((block) => block.image).length
   );
 
   return {

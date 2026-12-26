@@ -27,6 +27,8 @@ export interface PdfExtractedImage {
   width?: number;
   height?: number;
   alt?: string;
+  /** Nguồn ảnh: bitmap nhúng sẵn, hay vùng trang được chụp lại */
+  kind?: 'bitmap' | 'figure' | 'form' | 'table';
   /** Vùng ảnh trên trang, chuẩn hoá 0..1, gốc dưới-trái (cùng hệ với bbox của dòng) */
   bbox?: BBox;
 }
@@ -70,11 +72,23 @@ export interface PdfDigitalLine extends PdfLineItem {
   boldRatio: number; // Tỷ lệ ký tự in đậm trên dòng (0 -> 1)
 }
 
+/** Bảng dựng lại từ toạ độ chữ: hàng -> ô -> các dòng chữ trong ô */
+export interface PdfDigitalTable {
+  pageNumber: number;
+  top: number; // Mép trên của bảng, toạ độ PDF
+  rows: PdfDigitalLine[][][];
+}
+
 export interface PdfDigitalPage extends PdfExtractedPage {
   lines: PdfDigitalLine[];
   width: number;
   height: number;
   imageCount: number;
+  tables?: PdfDigitalTable[];
+  /** Trang có nét vẽ vector chưa đưa được vào EPUB */
+  hasUnhandledDrawing?: boolean;
+  /** Trang nhiều cột chưa dựng được thành bảng, thứ tự chữ có thể lẫn */
+  hasUnresolvedColumns?: boolean;
 }
 
 export interface PdfOutlineNode {
